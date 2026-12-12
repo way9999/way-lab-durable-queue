@@ -78,6 +78,15 @@ def _payload_json(payload):
         raise ValueError("payload exceeds JSON nesting or numeric limits") from exc
 
 
+class CommitOutcomeUnknown(sqlite3.OperationalError):
+    """COMMIT raised after its transaction ended; success versus rollback is unknown."""
+
+    def __init__(self, cause):
+        super().__init__("COMMIT outcome unknown; do not assume rollback or blindly retry")
+        self.sqlite_errorcode = cause.sqlite_errorcode
+        self.sqlite_errorname = cause.sqlite_errorname
+
+
 class Queue:
     """One connection per instance; use separate instances in separate threads/processes."""
 
@@ -117,7 +126,12 @@ class Queue:
         self._db.execute("BEGIN IMMEDIATE")
         try:
             yield
-            self._db.execute("COMMIT")
+            try:
+                self._db.execute("COMMIT")
+            except sqlite3.Error as exc:
+                if not self._db.in_transaction:
+                    raise CommitOutcomeUnknown(exc) from exc
+                raise
         except BaseException:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")

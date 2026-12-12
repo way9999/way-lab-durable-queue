@@ -956,7 +956,114 @@ def commit_contention(folder):
     return {"operations": results, "shared_reader_processes": len(results),
             "deadline_retries": commit_retry_deadlines(folder),
             "mixed_process_retries": commit_retry_history(folder),
+            "cancellation": cancellation(folder),
             "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
+
+
+def cancellation(folder):
+    """Real VM cancellation: distinguish known rollback from uncertain COMMIT."""
+    from copy import deepcopy
+
+    base = 1_700_000_000_000_000
+    cases = []
+    for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
+        for threshold in (1, 8, 20, 40, 80):
+            db = folder / f"cancel-{operation}-{threshold}.db"
+            model = QueueOracle()
+            now = base
+
+            def call(queue, op, args):
+                expected = model.apply(op, args, now)
+                actual = getattr(queue, op)(*args)
+                require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                        f"cancellation retry output mismatch: {operation}/{threshold}/{op}")
+                return actual
+
+            def snapshot():
+                with closing(sqlite3.connect(db)) as conn:
+                    require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                            "cancellation damaged database integrity")
+                    return [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                            conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+
+            def matches(rows, expected):
+                actual = [[r[0], json.loads(r[2]), r[3], r[4], r[6]] for r in rows]
+                wanted = [[t["task_id"], t["payload"], t["state"], t["token"], t["deadline"]]
+                          for t in expected.tasks]
+                return QueueOracle.identity(actual) == QueueOracle.identity(wanted)
+
+            with queue_clock(lambda: now), Queue(db) as queue:
+                for i in range(4):
+                    call(queue, "enqueue", [{"i": i, "nested": [True, 1.0]}, f"seed-{i}"])
+                    if i < 3:
+                        call(queue, "claim", ["seed", 1 if i < 2 else 3])
+                now += 1_000_000
+                args = ([{"new": True}, "new"] if operation == "enqueue" else
+                        ["replacement", 1] if operation == "claim" else
+                        [3, 1] if operation in ("ack", "nack") else [])
+                before = snapshot()
+                committed = deepcopy(model)
+                expected = committed.apply(operation, args, now)
+                ticks = 0
+                statements = []
+
+                def cancel():
+                    nonlocal ticks
+                    ticks += 1
+                    return int(ticks == threshold)
+
+                queue._db.set_trace_callback(statements.append)
+                queue._db.set_progress_handler(cancel, 1)
+                error = None
+                try:
+                    actual = getattr(queue, operation)(*args)
+                except sqlite3.OperationalError as exc:
+                    require(exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT,
+                            "unexpected cancellation error")
+                    error = exc
+                finally:
+                    queue._db.set_progress_handler(None, 0)
+                    queue._db.set_trace_callback(None)
+                require(not queue._db.in_transaction, "cancellation leaked a transaction")
+                after = snapshot()
+                if error is None:
+                    require(QueueOracle.identity(actual) == QueueOracle.identity(expected)
+                            and matches(after[0], committed), "cancellation success lost transition")
+                    model = committed
+                    outcome = "returned"
+                elif isinstance(error, project.CommitOutcomeUnknown):
+                    require("COMMIT" in statements and isinstance(error.__cause__, sqlite3.Error)
+                            and error.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT,
+                            "unknown outcome lost original COMMIT error")
+                    if after == before:
+                        outcome = "unknown_rolled_back"
+                    else:
+                        require(matches(after[0], committed), "uncertain COMMIT left a partial transition")
+                        model = committed
+                        outcome = "unknown_committed"
+                else:
+                    require(after == before, "ordinary cancellation error hid a committed operation")
+                    outcome = "rolled_back"
+                # Test-only observer resolves uncertainty before retry, not a public recovery API.
+                call(queue, operation, args)
+                now = base + 10_000_000
+                while (delivery := call(queue, "claim", ["drain", 1])) is not None:
+                    call(queue, "ack", [delivery["task_id"], delivery["token"]])
+                require(matches(snapshot()[0], model), "cancellation retry changed persisted state")
+            with queue_clock(lambda: now), Queue(db) as restarted:
+                for key, task in model.keys.items():
+                    call(restarted, "enqueue", [task["payload"], key])
+                    expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+                require(call(restarted, "claim", ["restart", 1]) is None,
+                        "cancellation restart resurrected completed work")
+                final = snapshot()
+                require(matches(final[0], model) and final[1] == [("tasks", len(model.tasks))],
+                        "cancellation consumed an ID or lost a generation")
+            cases.append({"operation": operation, "threshold": threshold,
+                          "progress_calls": ticks, "outcome": outcome,
+                          "retry_and_restart": True})
+    require(any(c["outcome"] == "rolled_back" for c in cases), "no cancellation rollback exercised")
+    return {"cases": cases, "scope": "one-shot VM cancellation; observer-resolved retry; not power loss"}
 
 
 def transaction_crash(folder):
