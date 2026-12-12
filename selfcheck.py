@@ -1345,13 +1345,23 @@ def history_matches(model, history, snapshot):
 
 
 def commit_retry_history(folder):
-    """Real COMMIT failures, then three-worker retries with distinct UTC samples."""
+    """COMMIT rollback, forced worker exit, then mixed retries with fresh ownership."""
     db = folder / "commit-history.db"
     base = 1_700_000_000_000_000
     model = QueueOracle()
     workers = []
     histories = []
     ordered_edges = 0
+    terminations = []
+
+    def start_worker():
+        proc = subprocess.Popen(
+            [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+             "--history-worker", str(db), "unused"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        workers.append(proc)
+        require(proc.stdout.readline().strip() == "ready", "COMMIT history worker startup failed")
+        return proc
 
     def snapshot():
         with closing(sqlite3.connect(db)) as conn:
@@ -1396,12 +1406,7 @@ def commit_retry_history(folder):
         pass
     try:
         for _ in range(3):
-            workers.append(subprocess.Popen(
-                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
-                 "--history-worker", str(db), "unused"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-        for proc in workers:
-            require(proc.stdout.readline().strip() == "ready", "COMMIT history worker startup failed")
+            start_worker()
         for operation in ("ack", "nack", "enqueue", "claim", "reclaim_expired"):
             now = base + len(histories) * 10_000_000
             with Queue(db) as queue:
@@ -1432,6 +1437,17 @@ def commit_retry_history(folder):
                 failed = batch([(operation, args)] * 3, failed_times, busy=True, serial=True)
                 require(all(h.get("error") == "SQLITE_BUSY" for h in failed),
                         "COMMIT history did not fail all three writes")
+                # The failed call returned after ROLLBACK, but this process never
+                # retries or closes Queue gracefully. Other workers stay alive.
+                index = len(terminations) % len(workers)
+                doomed = workers[index]
+                require(doomed.poll() is None, "COMMIT worker exited before forced termination")
+                doomed.kill()
+                stdout, stderr = doomed.communicate(timeout=5)
+                require(doomed.returncode != 0 and not stdout and not stderr,
+                        "COMMIT worker termination produced an unexpected response")
+                terminations.append({"operation": operation, "worker": index,
+                                     "exit_code": doomed.returncode})
                 gate.touch()
                 stdout, stderr = reader.communicate(timeout=5)
                 require(reader.returncode == 0 and not stdout and not stderr, "COMMIT history reader failed")
@@ -1443,6 +1459,18 @@ def commit_retry_history(folder):
                 if reader.poll() is None:
                     reader.kill()
                 reader.communicate(timeout=5)
+            # Queue initialization itself needs a write lock: release the shared
+            # reader before replacing only the dead worker's connection/process.
+            replacement = start_worker()
+            workers[index] = replacement
+            workers.pop()
+            with closing(sqlite3.connect(db)) as conn:
+                require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        "COMMIT worker restart damaged database integrity")
+                recovered = [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                             conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+            require(json.loads(json.dumps(recovered)) == before,
+                    "COMMIT worker restart consumed rows, IDs or tokens before retry")
             if operation in ("enqueue", "claim", "reclaim_expired"):
                 if operation == "enqueue":
                     retries = batch([("enqueue", [{"retry": value}, "enqueue-retry"])
@@ -1497,7 +1525,8 @@ def commit_retry_history(folder):
         return {"processes": 3, "shared_reader_processes": 5, "batches": len(histories),
                 "operations": sum(map(len, histories)), "commit_busy_rollbacks": 15,
                 "ordered_edges": ordered_edges, "histories": histories,
-                "scope": "five-operation COMMIT rollback then mixed worker UTC retries; bounded schedules"}
+                "forced_terminations": terminations, "spawned_worker_processes": 3 + len(terminations),
+                "scope": "five-operation COMMIT rollback then kill/restart and mixed UTC retries; bounded schedules"}
     finally:
         for proc in workers:
             if proc.poll() is None:
