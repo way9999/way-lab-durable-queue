@@ -66,6 +66,9 @@ def child(args):
             print("ready", flush=True)
             for line in sys.stdin:
                 request = json.loads(line)
+                queue._db.execute(f"PRAGMA busy_timeout={30 if request.get('commit_busy') else 5000}")
+                statements = []
+                queue._db.set_trace_callback(statements.append if request.get("commit_busy") else None)
                 print("armed", flush=True)
                 require(sys.stdin.readline().strip() == "go", "history gate missing")
                 with queue_clock(lambda: request["now"]):
@@ -74,6 +77,12 @@ def child(args):
                         result = {"result": getattr(queue, request["op"])(*request["args"])}
                     except ValueError:
                         result = {"error": "ValueError"}
+                    except sqlite3.OperationalError as exc:
+                        require(request.get("commit_busy") and exc.sqlite_errorcode == sqlite3.SQLITE_BUSY,
+                                "unexpected history SQLite failure")
+                        require("COMMIT" in statements and "ROLLBACK" in statements
+                                and not queue._db.in_transaction, "history busy did not roll back COMMIT")
+                        result = {"error": "SQLITE_BUSY"}
                     end = time.monotonic_ns()
                 print(json.dumps({**request, **result, "start": start, "end": end}), flush=True)
         return 0
@@ -946,6 +955,7 @@ def commit_contention(folder):
             require(restarted.claim("restart-empty", 10) is None, "restart resurrected completed task")
     return {"operations": results, "shared_reader_processes": len(results),
             "deadline_retries": commit_retry_deadlines(folder),
+            "mixed_process_retries": commit_retry_history(folder),
             "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
 
 
@@ -1207,6 +1217,11 @@ def history_matches(model, history, snapshot):
         candidate = deepcopy(model)
         for index in order:
             call = history[index]
+            # A verified failed COMMIT is an atomic no-op, not a successful model transition.
+            if call.get("error") == "SQLITE_BUSY":
+                if call.get("commit_busy") is not True or "result" in call:
+                    break
+                continue
             try:
                 expected = {"result": candidate.apply(call["op"], call["args"], call["now"])}
             except ValueError:
@@ -1220,6 +1235,135 @@ def history_matches(model, history, snapshot):
             if QueueOracle.identity(state) == QueueOracle.identity(snapshot):
                 return candidate
     return None
+
+
+def commit_retry_history(folder):
+    """Real COMMIT failures, then three-worker retries with distinct UTC samples."""
+    db = folder / "commit-history.db"
+    base = 1_700_000_000_000_000
+    model = QueueOracle()
+    workers = []
+    histories = []
+    ordered_edges = 0
+
+    def snapshot():
+        with closing(sqlite3.connect(db)) as conn:
+            return [[task, json.loads(payload), state, token, deadline]
+                    for task, payload, state, token, deadline in conn.execute(
+                        "SELECT task_id,payload_json,state,token,lease_until_us FROM tasks ORDER BY task_id")]
+
+    def call(queue, op, args, now):
+        expected = model.apply(op, args, now)
+        with queue_clock(lambda: now):
+            actual = getattr(queue, op)(*args)
+        require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                f"COMMIT history consumer mismatch: {op}: {actual!r} != {expected!r}")
+        return actual
+
+    def batch(calls, times, busy=False, serial=False):
+        nonlocal model, ordered_edges
+        for proc, (op, args), now in zip(workers, calls, times):
+            proc.stdin.write(json.dumps({"op": op, "args": args, "now": now,
+                                         "commit_busy": busy}) + "\n")
+            proc.stdin.flush()
+        for proc in workers:
+            require(proc.stdout.readline().strip() == "armed", "COMMIT history worker did not arm")
+        history = [None] * 3
+        for index in (2, 0, 1):
+            proc = workers[index]
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+            if serial:
+                history[index] = json.loads(proc.stdout.readline())
+        for index, proc in enumerate(workers):
+            if history[index] is None:
+                history[index] = json.loads(proc.stdout.readline())
+        matched = history_matches(model, history, snapshot())
+        require(matched is not None, f"no legal COMMIT retry serialization: {history!r}")
+        model = matched
+        ordered_edges += sum(a["end"] < b["start"] for a in history for b in history)
+        histories.append(history)
+        return history
+
+    with Queue(db):
+        pass
+    try:
+        for _ in range(3):
+            workers.append(subprocess.Popen(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+                 "--history-worker", str(db), "unused"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        for proc in workers:
+            require(proc.stdout.readline().strip() == "ready", "COMMIT history worker startup failed")
+        for operation in ("ack", "nack"):
+            now = base + len(histories) * 10_000_000
+            with Queue(db) as queue:
+                task = call(queue, "enqueue", [{"history": operation}, operation], now)
+                owner = call(queue, "claim", ["original", 1], now)
+            deadline = owner["lease_until_us"]
+            args = [task, owner["token"]]
+            marker = folder / f"history-{operation}-reader"
+            gate = folder / f"history-{operation}-release"
+            reader = subprocess.Popen(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"), "--read-worker",
+                 str(db), str(marker), str(gate)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                wait_for([marker], [reader])
+                before = json.loads(reader.stdout.readline())
+                failed = batch([(operation, args)] * 3,
+                               [deadline - 3, deadline - 2, deadline - 1], busy=True, serial=True)
+                require(all(h.get("error") == "SQLITE_BUSY" for h in failed),
+                        "COMMIT history did not fail all three writes")
+                gate.touch()
+                stdout, stderr = reader.communicate(timeout=5)
+                require(reader.returncode == 0 and not stdout and not stderr, "COMMIT history reader failed")
+                with closing(sqlite3.connect(db)) as conn:
+                    after = [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                             conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+                require(json.loads(json.dumps(after)) == before, "COMMIT history failures changed rows/IDs")
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+                reader.communicate(timeout=5)
+            batch([(operation, args), ("claim", ["replacement", 1]), ("reclaim_expired", [])],
+                  [deadline - 1, deadline, deadline + 1])
+            # Advance past any competitor lease, then roll old workers back before
+            # the original deadline. Replacement or completion must still fence them.
+            now = max([deadline] + [t["deadline"] for t in model.tasks if t["state"] == "leased"]) + 1
+            with Queue(db) as queue:
+                replacement = call(queue, "claim", ["drain", 1], now)
+            fenced = batch([("ack", args), ("nack", args), ("reclaim_expired", [])],
+                           [deadline - 1, deadline - 2, deadline - 3], serial=True)
+            require(fenced[0].get("result") is False and fenced[1].get("result") is False,
+                    "UTC rollback revived COMMIT retry ownership")
+            with Queue(db) as queue:
+                if replacement is not None:
+                    require(replacement["task_id"] == task and replacement["token"] > owner["token"],
+                            "COMMIT retry drain did not fence original generation")
+                    call(queue, "ack", [task, replacement["token"]], now)
+                require(call(queue, "claim", ["empty", 1], now) is None, "COMMIT retry duplicated work")
+        for proc in workers:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            require(proc.returncode == 0 and not proc.stderr.read(), "COMMIT history worker failed")
+        with Queue(db) as restarted:
+            for key, task in model.keys.items():
+                call(restarted, "enqueue", [task["payload"], key], now)
+            require(call(restarted, "claim", ["restart-empty", 1], now) is None,
+                    "COMMIT history restart resurrected work")
+        return {"processes": 3, "shared_reader_processes": 2, "batches": len(histories),
+                "operations": sum(map(len, histories)), "commit_busy_rollbacks": 6,
+                "ordered_edges": ordered_edges, "histories": histories,
+                "scope": "ack/nack COMMIT rollback then competing -1/0/+1 us UTC retries; bounded schedules"}
+    finally:
+        for proc in workers:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
 
 
 def concurrent_history(folder):
