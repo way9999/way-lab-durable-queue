@@ -1,0 +1,347 @@
+"""Fast, isolated consumer-level checks; child processes use this file as a worker."""
+
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+from project import MAX_LEASE_SECONDS, Queue
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def wait_for(paths, processes=()):
+    deadline = time.monotonic() + 8
+    while not all(path.exists() for path in paths):
+        for proc in processes:
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                raise AssertionError(f"worker exited before readiness: {proc.returncode}, {stdout}, {stderr}")
+        if time.monotonic() >= deadline:
+            raise AssertionError("worker readiness deadline exceeded")
+        time.sleep(0.005)
+
+
+def wait_expired(claim):
+    # Deadline itself is persisted UTC, not a duration relative to a restarted process.
+    seconds = (claim["lease_until_us"] - time.time_ns() // 1_000) / 1_000_000
+    if seconds > 0:
+        time.sleep(seconds + 0.015)
+
+
+def expect_value_error(call):
+    try:
+        call()
+    except ValueError:
+        return
+    raise AssertionError("invalid input was accepted")
+
+
+def child(args):
+    mode, db, marker = args[:3]
+    with Queue(db) as queue:
+        if mode == "--crash-worker":
+            claim = queue.claim("doomed", 0.20)
+            require(claim is not None, "crash worker needs a task")
+            pending = Path(marker + ".tmp")
+            pending.write_text(json.dumps(claim), encoding="utf-8")
+            pending.replace(marker)
+            # Parent kills this real process, never allowing ack or graceful teardown.
+            while True:
+                time.sleep(1)
+        gate, output, worker, action = args[3:]
+        Path(marker).write_text("ready", encoding="utf-8")
+        wait_for([Path(gate)])
+        if action == "enqueue":
+            result = queue.enqueue({"shared": [1, True, None]}, "shared-key")
+        elif action == "single":
+            result = queue.claim(worker, 30)
+        else:
+            result = []
+            while (claim := queue.claim(worker, 30)) is not None:
+                result.append(claim)
+        Path(output).write_text(json.dumps(result), encoding="utf-8")
+    return 0
+
+
+def race(folder, db, action, workers=6):
+    folder.mkdir()
+    gate = folder / "gate"
+    processes = []
+    markers = []
+    outputs = []
+    try:
+        for i in range(workers):
+            marker = folder / f"ready-{i}"
+            output = folder / f"result-{i}.json"
+            markers.append(marker)
+            outputs.append(output)
+            processes.append(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--race", str(db),
+                 str(marker), str(gate), str(output), f"worker-{i}", action],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        wait_for(markers, processes)
+        gate.write_text("start", encoding="utf-8")
+        for proc in processes:
+            stdout, stderr = proc.communicate(timeout=10)
+            require(proc.returncode == 0, f"worker failed: {stdout}\n{stderr}")
+        return [json.loads(path.read_text(encoding="utf-8")) for path in outputs]
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+
+def basic(folder):
+    db = folder / "basic.db"
+    with Queue(db) as queue:
+        require(queue.claim("empty", 1) is None, "empty queue must return None")
+        first = queue.enqueue({"z": [1, True, None], "a": "中文"}, "first")
+        require(queue.enqueue({"a": "中文", "z": [1, True, None]}, "first") == first,
+                "object key order must not create another task")
+        expect_value_error(lambda: queue.enqueue({"different": 1}, "first"))
+        second = queue.enqueue(None, "second")
+        before = time.time_ns() // 1_000
+        claim = queue.claim("worker-a", 10)
+        after = time.time_ns() // 1_000
+        require(claim["task_id"] == first and claim["payload"]["a"] == "中文", "claim payload/FIFO")
+        require(before + 10_000_000 <= claim["lease_until_us"] <= after + 10_000_000,
+                "lease must be absolute UTC microseconds")
+        require(not queue.ack(first, claim["token"] + 1), "wrong token accepted")
+        require(not queue.nack(second, claim["token"]), "wrong task accepted")
+        require(queue.nack(first, claim["token"]), "current nack rejected")
+        require(not queue.ack(first, claim["token"]), "nacked token accepted")
+        next_claim = queue.claim("worker-b", 10)
+        require(next_claim["task_id"] == first and next_claim["token"] > claim["token"],
+                "nack/reclaim must advance fencing token")
+        require(not queue.ack(first, claim["token"]), "old token accepted after new claim")
+        require(queue.ack(first, next_claim["token"]), "ack rejected")
+        require(not queue.ack(first, next_claim["token"]), "ack must not repeat")
+        require(not queue.nack(first, next_claim["token"]), "completed task nacked")
+    with Queue(db) as queue:
+        require(queue.enqueue({"a": "中文", "z": [1, True, None]}, "first") == first,
+                "completed idempotency key lost on restart")
+        claim = queue.claim("restart", 10)
+        require(claim["task_id"] == second and claim["payload"] is None, "restart lost pending task")
+        require(queue.ack(second, claim["token"]), "restart ack rejected")
+        require(queue.claim("empty", 1) is None, "done tasks redelivered")
+        require(queue.reclaim_expired() == 0, "unexpired/done tasks reclaimed")
+    with closing(sqlite3.connect(db)) as conn:
+        require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity")
+    return {"completed_tasks": 2, "integrity_check": "ok"}
+
+
+def expiration(folder):
+    db = folder / "expiry.db"
+    with Queue(db) as queue:
+        task = queue.enqueue(["retry"], "expiry")
+        old = queue.claim("old", 0.04)
+        require(queue.reclaim_expired() == 0, "live lease reclaimed")
+        wait_expired(old)
+        require(not queue.ack(task, old["token"]), "expired ack accepted before reclaim")
+        require(not queue.nack(task, old["token"]), "expired nack accepted before reclaim")
+        require(queue.reclaim_expired() == 1, "explicit reclaim did not release lease")
+        require(queue.reclaim_expired() == 0, "reclaim counted twice")
+        current = queue.claim("new", 0.04)
+        require(current["token"] > old["token"], "token reset after reclaim")
+        require(not queue.ack(task, old["token"]), "stale ack changed current owner")
+        require(not queue.nack(task, old["token"]), "stale nack changed current owner")
+        wait_expired(current)
+        automatic = queue.claim("automatic", 10)
+        require(automatic["task_id"] == task and automatic["token"] > current["token"],
+                "claim did not automatically reclaim expired lease")
+        require(not queue.ack(task, current["token"]), "expired owner fenced incorrectly")
+        require(queue.ack(task, automatic["token"]), "current owner cannot ack")
+    return {"deliveries": 3, "expired_and_stale_mutations_rejected": True}
+
+
+def crash_restart(folder):
+    db = folder / "crash.db"
+    marker = folder / "crash-claim.json"
+    with Queue(db) as queue:
+        task = queue.enqueue({"recover": True}, "crash")
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--crash-worker", str(db), str(marker)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        wait_for([marker], [proc])
+        claimed = json.loads(marker.read_text(encoding="utf-8"))
+        proc.kill()
+        stdout, stderr = proc.communicate(timeout=5)
+        require(proc.returncode != 0, f"worker not forcibly terminated: {stdout} {stderr}")
+        # New connection after actual termination: durable ownership still exists.
+        with Queue(db) as queue:
+            with closing(sqlite3.connect(db)) as conn:
+                row = conn.execute("SELECT state, token, lease_until_us FROM tasks WHERE task_id = ?",
+                                   (task,)).fetchone()
+            require(row == ("leased", claimed["token"], claimed["lease_until_us"]),
+                    "claim did not survive process death")
+            wait_expired(claimed)
+            recovered = queue.claim("survivor", 10)
+            require(recovered["task_id"] == task and recovered["payload"] == {"recover": True},
+                    "killed worker's task was lost")
+            require(recovered["token"] > claimed["token"], "recovery token did not increase")
+            require(not queue.ack(task, claimed["token"]), "killed worker's token remains valid")
+            require(queue.ack(task, recovered["token"]), "recovered ack rejected")
+        return {"worker_exit_code": proc.returncode, "redelivered_after_kill": True}
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+
+
+def concurrency(folder):
+    single_db = folder / "single.db"
+    with Queue(single_db) as queue:
+        task = queue.enqueue("single", "single")
+    results = race(folder / "single-race", single_db, "single")
+    claims = [item for item in results if item is not None]
+    require(len(claims) == 1 and claims[0]["task_id"] == task,
+            "concurrent claim produced more than one owner")
+    db = folder / "many.db"
+    with Queue(db) as queue:
+        ids = {queue.enqueue({"n": i}, f"many-{i}") for i in range(24)}
+    results = race(folder / "many-race", db, "drain")
+    claims = [claim for batch in results for claim in batch]
+    require(len(claims) == len(ids) and {item["task_id"] for item in claims} == ids,
+            "concurrent drain duplicated or lost a task")
+    with Queue(db) as queue:
+        for claim in claims:
+            require(queue.ack(claim["task_id"], claim["token"]), "concurrent claim cannot ack")
+        require(queue.claim("empty", 1) is None, "drained task redelivered")
+    duplicate_db = folder / "duplicate.db"
+    # No parent creates this database: exercise simultaneous first-open too.
+    duplicates = race(folder / "duplicate-race", duplicate_db, "enqueue")
+    require(len(set(duplicates)) == 1, "concurrent idempotency created multiple IDs")
+    with Queue(duplicate_db) as queue:
+        claim = queue.claim("consumer", 10)
+        require(claim["task_id"] == duplicates[0], "duplicate enqueue did not persist")
+        require(queue.claim("other", 10) is None, "duplicate enqueue created multiple tasks")
+        require(queue.ack(claim["task_id"], claim["token"]), "duplicate task ack")
+    return {"processes_per_race": 6, "single_task_winners": 1,
+            "distinct_concurrent_claims": 24, "concurrent_enqueue_ids": len(set(duplicates))}
+
+
+def malformed(folder):
+    db = folder / "invalid.db"
+    cyclic = []
+    cyclic.append(cyclic)
+    bad_payloads = [float("nan"), float("inf"), {1: "not a JSON key"},
+                    {"nested": [float("-inf")]}, {"set"}, b"bytes", (1, 2), cyclic]
+    with Queue(db) as queue:
+        for i, payload in enumerate(bad_payloads):
+            expect_value_error(lambda p=payload, i=i: queue.enqueue(p, f"bad-{i}"))
+        for key in (None, "", " ", 1, "\ud800"):
+            expect_value_error(lambda key=key: queue.enqueue({}, key))
+        for lease in (0, -1, True, "1", None, float("nan"), float("inf"), MAX_LEASE_SECONDS + 1):
+            expect_value_error(lambda lease=lease: queue.claim("worker", lease))
+        for worker in ("", " ", None, 1, "\ud800"):
+            expect_value_error(lambda worker=worker: queue.claim(worker, 1))
+        for method in (queue.ack, queue.nack):
+            for value in (True, 0, -1, 1.0, "1", 2**63):
+                expect_value_error(lambda method=method, value=value: method(value, 1))
+                expect_value_error(lambda method=method, value=value: method(1, value))
+        require(queue.claim("empty", 1) is None, "malformed payload left a task behind")
+        # Failed requests must not poison the transaction/connection.
+        task = queue.enqueue({"valid": [1, 2.5, False, None]}, "valid")
+        claim = queue.claim("worker", 10)
+        require(claim["task_id"] == task and queue.ack(task, claim["token"]),
+                "connection unusable after validation failure")
+    return {"invalid_payload_shapes": len(bad_payloads), "validation_rollback": "ok"}
+
+
+def cli(folder):
+    db = folder / "cli.db"
+
+    def invoke(request, code=0):
+        proc = subprocess.run([sys.executable, str(ROOT / "project.py"), str(db)],
+                              input=request, capture_output=True, text=True, timeout=5)
+        require(proc.returncode == code, f"CLI exit {proc.returncode}: {proc.stdout} {proc.stderr}")
+        require(not proc.stderr, f"CLI emitted unexpected stderr: {proc.stderr}")
+        response = json.loads(proc.stdout)
+        require(response["ok"] == (code == 0), "CLI envelope disagrees with exit code")
+        return response
+
+    invalid = ["{", "[]", '{"op":"enqueue","payload":NaN,"idempotency_key":"bad"}',
+               '{"op":"enqueue","payload":1e999,"idempotency_key":"bad"}',
+               '{"op":"enqueue","payload":{"x":1,"x":2},"idempotency_key":"bad"}',
+               '{"op":"enqueue","payload":null}', '{"op":[]}',
+               '{"op":"claim","worker":"x","lease_seconds":true}',
+               '{"op":"reclaim_expired","unexpected":1}', '{"op":"missing"}']
+    for request in invalid:
+        invoke(request, 2)
+    enqueue = '{"op":"enqueue","payload":{"cli":true},"idempotency_key":"cli"}'
+    task = invoke(enqueue)["result"]
+    require(invoke(enqueue)["result"] == task, "CLI duplicate enqueue")
+    invoke('{"op":"enqueue","payload":false,"idempotency_key":"cli"}', 2)
+    claim = invoke('{"op":"claim","worker":"cli","lease_seconds":10}')["result"]
+    require(claim["task_id"] == task and claim["payload"] == {"cli": True}, "CLI payload roundtrip")
+    require(invoke(json.dumps({"op": "nack", "task_id": task, "token": claim["token"]}))["result"],
+            "CLI nack rejected")
+    new = invoke('{"op":"claim","worker":"cli2","lease_seconds":10}')["result"]
+    require(new["token"] > claim["token"], "CLI fencing token did not advance")
+    require(not invoke(json.dumps({"op": "ack", "task_id": task, "token": claim["token"]}))["result"],
+            "CLI accepted stale token")
+    require(invoke(json.dumps({"op": "ack", "task_id": task, "token": new["token"]}))["result"],
+            "CLI ack rejected")
+    require(invoke('{"op":"claim","worker":"empty","lease_seconds":1}')["result"] is None,
+            "CLI empty claim must return null")
+    require(invoke('{"op":"reclaim_expired"}')["result"] == 0, "CLI reclaim count")
+    return {"malformed_requests_rejected": len(invalid), "all_operations": "ok"}
+
+
+def input_hashes():
+    manifest = ROOT / "input_hashes.json"
+    if not manifest.exists():
+        return {"scope": "standalone release; no private manifest or corpus required"}
+    hashes = json.loads(manifest.read_text(encoding="utf-8"))
+    require(type(hashes) is dict, "input_hashes.json must be an object")
+    # Each entry is a workspace-relative filename -> SHA-256 hex digest.
+    for name, expected in hashes.items():
+        path = (ROOT / name).resolve()
+        require(path.is_relative_to(ROOT), "input hash path escapes workspace")
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        require(actual == expected, f"input hash mismatch: {name}")
+    data = ROOT / "data"
+    present = {path.relative_to(ROOT).as_posix() for path in data.rglob("*") if path.is_file()}
+    listed = {Path(name).as_posix() for name in hashes if Path(name).parts[:1] == ("data",)}
+    require(present == listed, "data files missing from input manifest")
+    return {"verified_files": len(hashes), "data_files": len(present), "manifest_sha256":
+            hashlib.sha256(manifest.read_bytes()).hexdigest()}
+
+
+def main():
+    total = time.perf_counter()
+    results = {"input_hashes": input_hashes(), "checks": []}
+    with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
+        folder = Path(temp)
+        for check in (basic, expiration, crash_restart, concurrency, malformed, cli):
+            start = time.perf_counter()
+            detail = check(folder)
+            results["checks"].append({"name": check.__name__, "status": "passed",
+                                       "seconds": round(time.perf_counter() - start, 6),
+                                       "measurements": detail})
+    results["status"] = "passed"
+    results["seconds"] = round(time.perf_counter() - total, 6)
+    print(json.dumps(results, ensure_ascii=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race"):
+        sys.exit(child(sys.argv[1:]))
+    sys.exit(main())
