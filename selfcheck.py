@@ -61,8 +61,17 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
-    if mode == "--history-worker":
+    if mode in ("--history-worker", "--recovery-worker"):
+        if mode == "--recovery-worker":
+            print("opening-armed", flush=True)
+            require(sys.stdin.readline().strip() == "go", "recovery open gate missing")
         with Queue(db) as queue:
+            if mode == "--recovery-worker":
+                rows = queue._db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
+                sequence = queue._db.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
+                print(json.dumps({"snapshot_sha256": hashlib.sha256(
+                    json.dumps([rows, sequence]).encode("utf-8")).hexdigest(),
+                    "integrity": queue._db.execute("PRAGMA integrity_check").fetchone()[0]}), flush=True)
             print("ready", flush=True)
             for line in sys.stdin:
                 request = json.loads(line)
@@ -609,7 +618,7 @@ class QueueOracle:
             if op == "reclaim_expired":
                 return len(expired)
             # Durations are a deliberately small, exactly specified test alphabet.
-            durations = {0.000001: 1, 0.25: 250_000, 1: 1_000_000, 3: 3_000_000}
+            durations = {0.000001: 1, 0.25: 250_000, 1: 1_000_000, 3: 3_000_000, 10: 10_000_000}
             for task in self.tasks:
                 if task["state"] == "pending":
                     task.update(state="leased", token=task["token"] + 1,
@@ -1107,7 +1116,16 @@ def transaction_crash(folder):
                         f"{operation}: no valid hot journal header")
             require(hashlib.sha256(db.read_bytes()).hexdigest() != disk_before,
                     f"{operation}: dirty pages never reached database file")
+            recovery_copy = folder / f"recovery-{operation}.db"
+            if operation in ("enqueue", "claim", "nack"):
+                import shutil
+                shutil.copyfile(db, recovery_copy)
+                shutil.copyfile(str(db) + "-journal", str(recovery_copy) + "-journal")
             require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
+            # Preserve an unrecovered copy for mixed-consumer recovery, while
+            # retaining every original single-connection rollback/retry assertion.
+            mixed = (hot_recovery_history(folder, operation, before, now)
+                     if operation in ("enqueue", "claim", "nack") else None)
             with queue_clock(lambda: now), Queue(db) as queue:
                 require(queue.enqueue(payload, "original") == task, "original key lost")
                 expect_value_error(lambda: queue.enqueue({"different": True}, "original"))
@@ -1142,7 +1160,7 @@ def transaction_crash(folder):
                 require(restarted.claim("restart", 10) is None, "restart resurrected work")
             results[operation] = {"worker_exit_code": proc.returncode, "hot_journal": True,
                                   "dirty_database_pages": True, "snapshot_restored": True,
-                                  "retry_and_restart": True}
+                                  "retry_and_restart": True, "mixed_recovery": mixed}
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1309,6 +1327,110 @@ def resource_fencing(folder):
             "valid_writes_rejected": 2, "stale_writes_accepted": 2,
             "queue_stale_ownership_rejected": True,
             "scope": "synthetic external policies; task-local tokens are not resource versions"}
+
+
+def hot_recovery_history(folder, operation, before, now):
+    """Three gated fresh openers recover a copied hot journal, then mix API calls."""
+    db = folder / f"recovery-{operation}.db"
+    model = QueueOracle()
+    payload = {"original": "x" * 65536}
+    base = 1_700_000_000_000_000
+    model.apply("enqueue", [payload, "original"], base)
+    owner = None if operation == "enqueue" else model.apply("claim", ["original", 10], base)
+    workers = []
+    histories = []
+
+    def call(queue, op, args, utc):
+        expected = model.apply(op, args, utc)
+        with queue_clock(lambda: utc):
+            actual = getattr(queue, op)(*args)
+        require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                f"hot recovery consumer mismatch: {op}")
+        return actual
+
+    def batch(calls, times):
+        nonlocal model
+        for proc, (op, args), utc in zip(workers, calls, times):
+            proc.stdin.write(json.dumps({"op": op, "args": args, "now": utc}) + "\n")
+            proc.stdin.flush()
+        for proc in workers:
+            require(proc.stdout.readline().strip() == "armed", "recovery worker did not arm")
+        for proc in workers:
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+        history = [json.loads(proc.stdout.readline()) for proc in workers]
+        with closing(sqlite3.connect(db)) as conn:
+            snapshot = [[task, json.loads(value), state, token, deadline]
+                        for task, value, state, token, deadline in conn.execute(
+                            "SELECT task_id,payload_json,state,token,lease_until_us FROM tasks ORDER BY task_id")]
+        matched = history_matches(model, history, snapshot)
+        require(matched is not None, f"no legal post-recovery serialization: {history!r}")
+        model = matched
+        histories.append(history)
+        return history
+
+    try:
+        # No SQLite connection touches this copy before all three openers are gated.
+        for _ in range(3):
+            workers.append(subprocess.Popen(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+                 "--recovery-worker", str(db), "unused"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        for proc in workers:
+            require(proc.stdout.readline().strip() == "opening-armed", "recovery opener did not arm")
+        for proc in workers:
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+        digest = hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest()
+        for proc in workers:
+            opened = json.loads(proc.stdout.readline())
+            require(opened == {"snapshot_sha256": digest, "integrity": "ok"},
+                    "concurrent opener did not recover exact committed state/sequence")
+            require(proc.stdout.readline().strip() == "ready", "recovery opener not ready")
+        with closing(sqlite3.connect(db)) as conn:
+            restored = [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                        conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+        require(json.loads(json.dumps(restored)) == before, "concurrent recovery changed committed rows")
+        if owner is None:
+            batch([("claim", [f"recovered-{i}", 1]) for i in range(3)], [now - 1, now, now + 1])
+        else:
+            deadline = owner["lease_until_us"]
+            batch([("nack", [1, 1]), ("claim", ["replacement", 1]), ("reclaim_expired", [])],
+                  [deadline - 1, deadline, deadline + 1])
+        batch([("enqueue", [{"recovery": value}, "recovery-key"]) for value in (1, 1, 2)],
+              [now - 1, now, now + 1])
+        utc = max([now] + [t["deadline"] for t in model.tasks if t["state"] == "leased"])
+        batch([("claim", ["boundary", 1]), ("reclaim_expired", []), ("ack", [1, 1])],
+              [utc, utc + 1, utc - 1])
+        utc = max([utc] + [t["deadline"] for t in model.tasks if t["state"] == "leased"]) + 1
+        with Queue(db) as queue:
+            while (delivery := call(queue, "claim", ["drain", 1], utc)) is not None:
+                call(queue, "ack", [delivery["task_id"], delivery["token"]], utc)
+        stale = batch([("ack", [1, 1]), ("nack", [1, 1]), ("reclaim_expired", [])],
+                      [base - 1, base, base + 1])
+        require(stale[0].get("result") is False and stale[1].get("result") is False,
+                "post-recovery clock rollback revived completed ownership")
+        for proc in workers:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            require(proc.returncode == 0 and not proc.stderr.read(), "recovery worker failed")
+        with Queue(db) as queue:
+            for key, task in model.keys.items():
+                call(queue, "enqueue", [task["payload"], key], utc)
+                expect_value_error(lambda: queue.enqueue(["conflict", task["payload"]], key))
+            require(call(queue, "claim", ["restart-empty", 1], utc) is None,
+                    "post-recovery restart resurrected work")
+        return {"processes": 3, "batches": len(histories), "operations": sum(map(len, histories)),
+                "restored_snapshots": 3, "histories": histories,
+                "scope": "copied dirty database and hot journal; concurrent fresh openers; bounded UTC schedules"}
+    finally:
+        for proc in workers:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
 
 
 def history_matches(model, history, snapshot):
@@ -1724,6 +1846,7 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker",
-                                           "--transaction-worker", "--response-worker", "--history-worker"):
+                                           "--transaction-worker", "--response-worker", "--history-worker",
+                                           "--recovery-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())
