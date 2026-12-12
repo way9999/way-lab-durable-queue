@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import random
 import sqlite3
 import subprocess
 import sys
@@ -425,6 +426,178 @@ def cli(folder):
     return {"malformed_requests_rejected": len(invalid), "all_operations": "ok"}
 
 
+class QueueOracle:
+    """Small in-memory specification: no SQL, production helpers or real clock."""
+
+    def __init__(self):
+        self.tasks = []
+        self.keys = {}
+
+    @staticmethod
+    def identity(value):
+        # Type tags distinguish bool/int, int/float and signed zero independently
+        # of the queue's canonical JSON encoder. Only valid JSON enters this model.
+        if type(value) is dict:
+            return (dict, tuple(sorted((key, QueueOracle.identity(item))
+                                      for key, item in value.items())))
+        if type(value) is list:
+            return (list, tuple(QueueOracle.identity(item) for item in value))
+        if type(value) is float:
+            return (float, repr(value))
+        return (type(value), value)
+
+    def apply(self, op, args, now):
+        if op == "enqueue":
+            payload, key = args
+            if key in self.keys:
+                task = self.keys[key]
+                if self.identity(payload) != self.identity(task["payload"]):
+                    raise ValueError("conflicting key")
+                return task["task_id"]
+            task = {"task_id": len(self.tasks) + 1, "payload": payload,
+                    "state": "pending", "token": 0, "deadline": None}
+            self.tasks.append(task)
+            self.keys[key] = task
+            return task["task_id"]
+        if op in ("claim", "reclaim_expired"):
+            expired = [task for task in self.tasks
+                       if task["state"] == "leased" and now >= task["deadline"]]
+            for task in expired:
+                task.update(state="pending", deadline=None)
+            if op == "reclaim_expired":
+                return len(expired)
+            # Durations are a deliberately small, exactly specified test alphabet.
+            durations = {0.000001: 1, 0.25: 250_000, 1: 1_000_000, 3: 3_000_000}
+            for task in self.tasks:
+                if task["state"] == "pending":
+                    task.update(state="leased", token=task["token"] + 1,
+                                deadline=now + durations[args[1]])
+                    return {"task_id": task["task_id"], "payload": task["payload"],
+                            "token": task["token"], "lease_until_us": task["deadline"]}
+            return None
+        task_id, token = args
+        for task in self.tasks:
+            if (task["task_id"] == task_id and task["state"] == "leased"
+                    and task["token"] == token and now < task["deadline"]):
+                task.update(state="done" if op == "ack" else "pending", deadline=None)
+                return True
+        return False
+
+
+def state_machine(folder):
+    seed = 720261213
+    counts = {"operations": 0, "restarts": 0, "conflicts": 0, "claims": 0}
+    for trace_number in range(6):
+        rng = random.Random(seed + trace_number)
+        oracle = QueueOracle()
+        now = 1_700_000_000_000_000
+        db = folder / f"model-{trace_number}.db"
+        queue = Queue(db)
+        history = []
+        trace = []
+
+        def step(op, *args):
+            nonlocal queue, now
+            trace.append((now, op, args))
+            def fail(message):
+                raise AssertionError(f"{message}: seed={seed + trace_number}, trace={trace!r}")
+            if op == "restart":
+                queue.close()
+                queue = Queue(db)
+                counts["restarts"] += 1
+                return None
+            if op == "advance":
+                now += args[0]
+                return None
+            counts["operations"] += 1
+            try:
+                expected = oracle.apply(op, args, now)
+            except ValueError:
+                try:
+                    queue.enqueue(*args)
+                except ValueError:
+                    counts["conflicts"] += 1
+                    return None
+                fail("enqueue conflict accepted")
+            actual = getattr(queue, op)(*args)
+            if QueueOracle.identity(actual) != QueueOracle.identity(expected):
+                fail(f"model expected {expected!r}, got {actual!r}")
+            if op == "claim" and expected is not None:
+                history.append(expected)
+                counts["claims"] += 1
+            return expected
+
+        with patch("project._now_us", side_effect=lambda: now):
+            try:
+                step("claim", "empty", 1)
+                first = step("enqueue", {"b": [True, None], "a": "中文"}, "a")
+                step("enqueue", {"a": "中文", "b": [True, None]}, "a")
+                step("enqueue", {"a": False}, "a")
+                second = step("enqueue", None, "b")
+                old = step("claim", "old", 1)
+                step("advance", 999_999)
+                step("reclaim_expired")
+                step("ack", first, old["token"] + 1)
+                step("restart")
+                step("advance", 1)
+                step("ack", first, old["token"])
+                step("nack", first, old["token"])
+                current = step("claim", "replacement", 1)
+                step("ack", first, old["token"])
+                step("nack", first, current["token"])
+                current = step("claim", "retry", 1)
+                step("ack", first, current["token"])
+                step("ack", first, current["token"])
+                step("restart")
+                step("enqueue", {"a": "中文", "b": [True, None]}, "a")
+                step("enqueue", 0, "a")
+                current = step("claim", "second", 0.000001)
+                require(current["task_id"] == second, "model trace lost second task")
+                step("advance", 1)
+                step("reclaim_expired")
+                step("reclaim_expired")
+                step("ack", second, current["token"])
+                # Canonical equality must not collapse Python-equal JSON numbers.
+                for key, value, conflict in (("int", 1, 1.0), ("zero", 0.0, -0.0),
+                                             ("bool", True, 1)):
+                    step("enqueue", value, key)
+                    step("enqueue", conflict, key)
+                for _ in range(40):
+                    action = rng.randrange(8)
+                    if action == 0:
+                        key = rng.choice(("x", "y", "z"))
+                        step("enqueue", rng.choice((None, False, [1, "é"], {"n": 2})), key)
+                    elif action <= 2:
+                        step("claim", f"worker-{rng.randrange(3)}",
+                             rng.choice((0.000001, 0.25, 1, 3)))
+                    elif action <= 4:
+                        owner = rng.choice(history)
+                        step("ack" if action == 3 else "nack", owner["task_id"],
+                             owner["token"] + rng.choice((0, 0, 1)))
+                    elif action == 5:
+                        step("advance", rng.choice((-1_000_000, 1, 250_000, 4_000_000)))
+                    elif action == 6:
+                        step("reclaim_expired")
+                    else:
+                        step("restart")
+                step("ack", 999, 1)
+                step("nack", 999, 1)
+                step("advance", 100_000_000)
+                step("restart")
+                # Consumer-visible final drain exposes lost/extra tasks or bad state
+                # even if an erroneous mutation initially returned the right value.
+                while (owner := step("claim", "final", 3)) is not None:
+                    step("ack", owner["task_id"], owner["token"])
+                step("restart")
+                for key, task in oracle.keys.items():
+                    step("enqueue", task["payload"], key)
+                step("claim", "done", 1)
+            finally:
+                queue.close()
+    return {"seed": seed, "traces": 6, "random_steps_per_trace": 40, **counts,
+            "oracle": "independent in-memory state machine; synthetic valid JSON"}
+
+
 def input_hashes():
     manifest = ROOT / "input_hashes.json"
     if not manifest.exists():
@@ -451,7 +624,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
         for check in (basic, expiration, crash_restart, concurrency, lock_contention,
-                      clock_jumps, malformed, cli):
+                      clock_jumps, state_machine, malformed, cli):
             start = time.perf_counter()
             detail = check(folder)
             results["checks"].append({"name": check.__name__, "status": "passed",
