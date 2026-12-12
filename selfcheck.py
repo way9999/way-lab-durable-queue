@@ -753,6 +753,98 @@ def input_hashes():
             hashlib.sha256(manifest.read_bytes()).hexdigest()}
 
 
+def commit_retry_deadlines(folder):
+    """A failed COMMIT grants no ownership extension to a later retry."""
+    base = 1_700_000_000_000_000
+    results = []
+    for operation in ("ack", "nack"):
+        db = folder / f"retry-deadline-{operation}.db"
+        marker = folder / f"retry-deadline-{operation}-reader"
+        gate = folder / f"retry-deadline-{operation}-release"
+        model = QueueOracle()
+        now = [base]
+        with queue_clock(lambda: now[0]), Queue(db) as original, Queue(db) as competitor:
+            def call(queue, op, args):
+                expected = model.apply(op, args, now[0])
+                actual = getattr(queue, op)(*args)
+                require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                        f"COMMIT retry {op} at {now[0]}: {actual!r} != {expected!r}")
+                return actual
+
+            owners = []
+            for offset in (-1, 0, 1):
+                now[0] = base + 10 * len(owners)
+                call(original, "enqueue", [{"retry": operation, "offset": offset}, str(offset)])
+                owners.append(call(original, "claim", ["original", 1]))
+            proc = subprocess.Popen(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"), "--read-worker",
+                 str(db), str(marker), str(gate)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            statements = []
+            try:
+                wait_for([marker], [proc])
+                before = json.loads(proc.stdout.readline())
+                original._db.execute("PRAGMA busy_timeout=30")
+                original._db.set_trace_callback(statements.append)
+                for owner in owners:
+                    now[0] = owner["lease_until_us"] - 1
+                    statements.clear()
+                    try:
+                        getattr(original, operation)(owner["task_id"], owner["token"])
+                    except sqlite3.OperationalError as exc:
+                        require(exc.sqlite_errorcode == sqlite3.SQLITE_BUSY, "unexpected retry failure")
+                    else:
+                        raise AssertionError("ownership mutation returned before blocked COMMIT")
+                    require("COMMIT" in statements and "ROLLBACK" in statements
+                            and not original._db.in_transaction, "retry did not roll back COMMIT")
+                original._db.set_trace_callback(None)
+                gate.touch()
+                stdout, stderr = proc.communicate(timeout=5)
+                require(proc.returncode == 0 and not stdout and not stderr, "retry reader failed")
+                with closing(sqlite3.connect(db)) as observer:
+                    after = [observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                             observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+                require(json.loads(json.dumps(after)) == before, "failed retries changed durable state")
+                original._db.execute("PRAGMA busy_timeout=5000")
+                for offset, owner in zip((-1, 0, 1), owners):
+                    task, token, deadline = owner["task_id"], owner["token"], owner["lease_until_us"]
+                    now[0] = deadline + offset
+                    accepted = call(original, operation, [task, token])
+                    require(accepted is (offset == -1), "retry reused pre-failure lease validation")
+                    replacement = None
+                    if operation == "nack" or offset != -1:
+                        # Another connection observes a later UTC, then the original rolls back.
+                        now[0] = deadline + 1
+                        if offset == 0:
+                            call(competitor, "reclaim_expired", [])
+                        replacement = call(competitor, "claim", ["replacement", 1])
+                        require(replacement["task_id"] == task and replacement["token"] == token + 1,
+                                "failed COMMIT consumed a generation or changed FIFO")
+                        now[0] = deadline - 1
+                        for stale_op in ("ack", "nack"):
+                            require(call(original, stale_op, [task, token]) is False,
+                                    "clock rollback revived replaced ownership")
+                        now[0] = deadline + 1
+                        call(competitor, "ack", [task, replacement["token"]])
+                    results.append({"operation": operation, "retry_offset_us": offset,
+                                    "accepted": accepted, "replacement_token":
+                                    replacement["token"] if replacement else None})
+                require(call(original, "claim", ["empty", 1]) is None, "retry duplicated work")
+            finally:
+                original._db.set_trace_callback(None)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=5)
+        with Queue(db) as restarted:
+            for offset, owner in zip((-1, 0, 1), owners):
+                require(restarted.enqueue({"retry": operation, "offset": offset}, str(offset))
+                        == owner["task_id"], "retry restart lost completed key")
+            require(restarted.claim("restart-empty", 1) is None, "retry restart resurrected task")
+    return {"cases": results, "commit_busy_rollbacks": 6, "shared_reader_processes": 2,
+            "stale_token_checks": 10,
+            "scope": "ack/nack retry at deadline -1/0/+1 us; two connection UTC; not exhaustive"}
+
+
 def commit_contention(folder):
     """A real shared reader permits BEGIN/UPDATE but prevents COMMIT in DELETE mode."""
     base = 1_700_000_000_000_000
@@ -853,6 +945,7 @@ def commit_contention(folder):
                         "restart lost retried enqueue key")
             require(restarted.claim("restart-empty", 10) is None, "restart resurrected completed task")
     return {"operations": results, "shared_reader_processes": len(results),
+            "deadline_retries": commit_retry_deadlines(folder),
             "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
 
 
