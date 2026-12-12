@@ -1,6 +1,6 @@
 """Fast, isolated consumer-level checks; child processes use this file as a worker."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -11,11 +11,22 @@ import sys
 import tempfile
 import time
 
-from unittest.mock import patch
+import project
 from project import MAX_LEASE_SECONDS, Queue
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+@contextmanager
+def queue_clock(now):
+    """Override only queue UTC; always restore it, including nested/error exits."""
+    previous = project._now_us
+    project._now_us = now
+    try:
+        yield
+    finally:
+        project._now_us = previous
 
 
 def require(condition, message):
@@ -52,9 +63,28 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
+    if mode == "--response-worker":
+        operation, now, task, token, effects = args[3:]
+        with queue_clock(lambda: int(now)), Queue(db) as queue:
+            if operation == "enqueue":
+                queue.enqueue({"response": ["lost", None]}, "lost-response")
+            elif operation == "ack":
+                require(queue.ack(int(task), int(token)), "worker ack was rejected")
+            else:
+                claim = queue.claim("effect-worker", 10)
+                require(claim is not None, "effect worker needs a task")
+                with closing(sqlite3.connect(effects)) as conn, conn:
+                    conn.execute("INSERT INTO effects VALUES (?, ?)",
+                                 (claim["task_id"], claim["token"]))
+            # Test-only barrier: operation committed, no result sent to the caller.
+            pending = Path(marker + ".tmp")
+            pending.write_text("committed", encoding="utf-8")
+            pending.replace(marker)
+            while True:
+                time.sleep(1)
     if mode == "--transaction-worker":
         operation, now, task, token = args[3:]
-        with patch("project._now_us", return_value=int(now)), Queue(db) as queue:
+        with queue_clock(lambda: int(now)), Queue(db) as queue:
             queue._db.execute("PRAGMA cache_size=1")
             queue._db.execute("PRAGMA cache_spill=1")
 
@@ -85,7 +115,9 @@ def child(args):
             conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
             sequence = conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
-            Path(marker).write_text(json.dumps([rows, sequence]), encoding="utf-8")
+            pending = Path(marker + ".tmp")
+            pending.write_text(json.dumps([rows, sequence]), encoding="utf-8")
+            pending.replace(marker)
             wait_for([Path(args[3])])
             conn.execute("ROLLBACK")
         return 0
@@ -97,7 +129,9 @@ def child(args):
             time.sleep(0.12)
             before_unlock = time.time_ns() // 1_000
             conn.execute("ROLLBACK")
-            Path(marker + ".released").write_text(str(before_unlock), encoding="utf-8")
+            pending = Path(marker + ".released.tmp")
+            pending.write_text(str(before_unlock), encoding="utf-8")
+            pending.replace(marker + ".released")
         return 0
     with Queue(db) as queue:
         if mode == "--crash-worker":
@@ -196,7 +230,7 @@ def basic(folder):
 def expiration(folder):
     db = folder / "expiry.db"
     now = [1_700_000_000_000_000]
-    with patch("project._now_us", side_effect=lambda: now[0]), Queue(db) as queue:
+    with queue_clock(lambda: now[0]), Queue(db) as queue:
         task = queue.enqueue(["retry"], "expiry")
         old = queue.claim("old", 0.04)
         require(queue.reclaim_expired() == 0, "live lease reclaimed")
@@ -356,7 +390,7 @@ def clock_jumps(folder):
     day = 86_400_000_000
     now = base
     # Inject only the queue clock, not system time or monotonic test deadlines.
-    with patch("project._now_us", side_effect=lambda: now):
+    with queue_clock(lambda: now):
         with Queue(folder / "clock-forward.db") as queue:
             task = queue.enqueue("forward", "forward")
             old = queue.claim("old", 10)
@@ -596,7 +630,7 @@ def state_machine(folder):
                 counts["claims"] += 1
             return expected
 
-        with patch("project._now_us", side_effect=lambda: now):
+        with queue_clock(lambda: now):
             try:
                 step("claim", "empty", 1)
                 first = step("enqueue", {"b": [True, None], "a": "中文"}, "a")
@@ -696,7 +730,7 @@ def commit_contention(folder):
         marker = folder / f"commit-{operation}-reader"
         gate = folder / f"commit-{operation}-release"
         now = [base]
-        with patch("project._now_us", side_effect=lambda: now[0]), Queue(db) as queue:
+        with queue_clock(lambda: now[0]), Queue(db) as queue:
             task = queue.enqueue({"commit": operation}, "original")
             owner = None
             if operation != "enqueue":
@@ -797,7 +831,7 @@ def transaction_crash(folder):
         db, marker = folder / f"kill-{operation}.db", folder / f"kill-{operation}.json"
         now = 1_700_000_000_000_000
         payload = {"original": "x" * 65536}
-        with patch("project._now_us", side_effect=lambda: now), Queue(db) as queue:
+        with queue_clock(lambda: now), Queue(db) as queue:
             task = queue.enqueue(payload, "original")
             owner = None if operation == "enqueue" else queue.claim("original", 10)
             if operation in ("claim", "reclaim_expired"):
@@ -832,7 +866,7 @@ def transaction_crash(folder):
             require(hashlib.sha256(db.read_bytes()).hexdigest() != disk_before,
                     f"{operation}: dirty pages never reached database file")
             require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
-            with patch("project._now_us", side_effect=lambda: now), Queue(db) as queue:
+            with queue_clock(lambda: now), Queue(db) as queue:
                 require(queue.enqueue(payload, "original") == task, "original key lost")
                 expect_value_error(lambda: queue.enqueue({"different": True}, "original"))
                 if operation == "enqueue":
@@ -874,13 +908,105 @@ def transaction_crash(folder):
     return {"operations": results, "scope": "five pre-COMMIT kills; DELETE journal; not power loss"}
 
 
+def lost_response(folder):
+    """Kill after commit but before response; external storage is deliberately separate."""
+    base = 1_700_000_000_000_000
+    payload = {"response": ["lost", None]}
+    exits = {}
+
+    def terminate(operation, db, task=0, token=0, effects="unused"):
+        marker = folder / f"response-{operation}.ready"
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--response-worker",
+             str(db), str(marker), operation, str(base), str(task), str(token), str(effects)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            wait_for([marker], [proc])
+            require(marker.read_text(encoding="utf-8") == "committed", "missing commit barrier")
+            proc.kill()
+            stdout, stderr = proc.communicate(timeout=5)
+            require(proc.returncode != 0, "response worker exited normally")
+            require(stdout == "" and stderr == "", f"unexpected worker response: {stdout} {stderr}")
+            exits[operation] = proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+    db = folder / "response-enqueue.db"
+    terminate("enqueue", db)
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT task_id, state, token FROM tasks").fetchall()
+    require(rows == [(1, "pending", 0)], "enqueue commit lost or duplicated before retry")
+    with queue_clock(lambda: base), Queue(db) as queue:
+        require(queue.enqueue(payload, "lost-response") == 1, "lost enqueue response changed ID")
+        expect_value_error(lambda: queue.enqueue({"changed": True}, "lost-response"))
+        claimed = queue.claim("enqueue-retry", 10)
+        require(claimed == {"task_id": 1, "payload": payload, "token": 1,
+                            "lease_until_us": base + 10_000_000}, "retried enqueue corrupted task")
+        require(queue.ack(1, 1), "enqueue retry task could not finish")
+        require(queue.claim("empty", 10) is None, "enqueue retry created another delivery")
+
+    db = folder / "response-ack.db"
+    with queue_clock(lambda: base), Queue(db) as queue:
+        task = queue.enqueue(payload, "lost-response")
+        claim = queue.claim("ack-worker", 10)
+    terminate("ack", db, task, claim["token"])
+    with closing(sqlite3.connect(db)) as conn:
+        require(conn.execute("SELECT state, token FROM tasks").fetchall() == [("done", 1)],
+                "ack did not commit before lost response")
+    with queue_clock(lambda: base + 10_000_000), Queue(db) as queue:
+        require(queue.ack(task, claim["token"]) is False, "repeated ack must report no transition")
+        require(queue.nack(task, claim["token"]) is False, "done task was requeued")
+        require(queue.reclaim_expired() == 0, "done ack was reclaimed")
+        require(queue.enqueue(payload, "lost-response") == task, "done key was lost")
+        require(queue.claim("restart", 10) is None, "committed ack was redelivered")
+
+    db = folder / "response-effect.db"
+    effects = folder / "external-effects.db"
+    with closing(sqlite3.connect(effects)) as conn, conn:
+        conn.execute("CREATE TABLE effects(task_id INTEGER NOT NULL, token INTEGER NOT NULL)")
+    with Queue(db) as queue:
+        task = queue.enqueue({"synthetic_effect": True}, "effect")
+    terminate("effect", db, effects=effects)
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT task_id, state, token, lease_until_us FROM tasks").fetchall()
+    require(rows == [(task, "leased", 1, base + 10_000_000)], "effect worker acked or lost lease")
+    with closing(sqlite3.connect(effects)) as conn:
+        require(conn.execute("SELECT * FROM effects").fetchall() == [(task, 1)],
+                "external effect did not survive termination")
+    with queue_clock(lambda: base + 10_000_000), Queue(db) as queue:
+        require(queue.ack(task, 1) is False, "expired effect owner accepted at deadline")
+        recovered = queue.claim("effect-recovery", 10)
+        require(recovered == {"task_id": task, "payload": {"synthetic_effect": True},
+                              "token": 2, "lease_until_us": base + 20_000_000},
+                "effect not redelivered with new fencing generation")
+        require(queue.ack(task, 1) is False and queue.nack(task, 1) is False,
+                "old owner changed recovered task")
+        with closing(sqlite3.connect(effects)) as conn, conn:
+            conn.execute("INSERT INTO effects VALUES (?, ?)", (task, recovered["token"]))
+        require(queue.ack(task, recovered["token"]), "recovered effect ack rejected")
+    with Queue(db) as queue:
+        require(queue.claim("done", 10) is None, "effect task redelivered after ack")
+        require(queue.enqueue({"synthetic_effect": True}, "effect") == task, "effect key lost")
+    with closing(sqlite3.connect(effects)) as conn:
+        require(conn.execute("SELECT * FROM effects ORDER BY rowid").fetchall() == [(task, 1), (task, 2)],
+                "expected two separately committed external effects")
+    return {"worker_exit_codes": exits, "enqueue_retry_same_id": True,
+            "ack_retry": False, "committed_ack_not_redelivered": True,
+            "external_effect_count": 2, "effect_task_count": 1,
+            "scope": "three real post-commit kills; separate synthetic effect store; controlled UTC"}
+
+
 def main():
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
         for check in (basic, expiration, crash_restart, concurrency, lock_contention,
-                      commit_contention, transaction_crash, clock_jumps, state_machine, malformed, cli):
+                      commit_contention, transaction_crash, lost_response, clock_jumps,
+                      state_machine, malformed, cli):
             start = time.perf_counter()
             detail = check(folder)
             results["checks"].append({"name": check.__name__, "status": "passed",
@@ -893,6 +1019,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker", "--transaction-worker"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker",
+                                           "--transaction-worker", "--response-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())
