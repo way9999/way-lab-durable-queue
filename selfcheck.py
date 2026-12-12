@@ -52,6 +52,34 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
+    if mode == "--transaction-worker":
+        operation, now, task, token = args[3:]
+        with patch("project._now_us", return_value=int(now)), Queue(db) as queue:
+            queue._db.execute("PRAGMA cache_size=1")
+            queue._db.execute("PRAGMA cache_spill=1")
+
+            def before_commit(statement):
+                if statement != "COMMIT":
+                    return
+                rows = queue._db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
+                sequence = queue._db.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
+                pending = Path(marker + ".tmp")
+                pending.write_text(json.dumps([rows, sequence]), encoding="utf-8")
+                pending.replace(marker)
+                # SQL updates finished; COMMIT has not executed. Parent kills us.
+                while True:
+                    time.sleep(1)
+
+            queue._db.set_trace_callback(before_commit)
+            if operation == "enqueue":
+                queue.enqueue({"new": "x" * 65536}, "new")
+            elif operation == "claim":
+                queue.claim("replacement", 10)
+            elif operation == "reclaim_expired":
+                queue.reclaim_expired()
+            else:
+                getattr(queue, operation)(int(task), int(token))
+        raise AssertionError("transaction worker returned before termination")
     if mode == "--read-worker":
         with closing(sqlite3.connect(db, isolation_level=None)) as conn:
             conn.execute("BEGIN")
@@ -167,11 +195,12 @@ def basic(folder):
 
 def expiration(folder):
     db = folder / "expiry.db"
-    with Queue(db) as queue:
+    now = [1_700_000_000_000_000]
+    with patch("project._now_us", side_effect=lambda: now[0]), Queue(db) as queue:
         task = queue.enqueue(["retry"], "expiry")
         old = queue.claim("old", 0.04)
         require(queue.reclaim_expired() == 0, "live lease reclaimed")
-        wait_expired(old)
+        now[0] = old["lease_until_us"]
         require(not queue.ack(task, old["token"]), "expired ack accepted before reclaim")
         require(not queue.nack(task, old["token"]), "expired nack accepted before reclaim")
         require(queue.reclaim_expired() == 1, "explicit reclaim did not release lease")
@@ -180,7 +209,7 @@ def expiration(folder):
         require(current["token"] > old["token"], "token reset after reclaim")
         require(not queue.ack(task, old["token"]), "stale ack changed current owner")
         require(not queue.nack(task, old["token"]), "stale nack changed current owner")
-        wait_expired(current)
+        now[0] = current["lease_until_us"]
         automatic = queue.claim("automatic", 10)
         require(automatic["task_id"] == task and automatic["token"] > current["token"],
                 "claim did not automatically reclaim expired lease")
@@ -761,13 +790,97 @@ def commit_contention(folder):
             "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
 
 
+def transaction_crash(folder):
+    """Kill writers after dirty pages spill, before COMMIT; recover hot journals."""
+    results = {}
+    for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
+        db, marker = folder / f"kill-{operation}.db", folder / f"kill-{operation}.json"
+        now = 1_700_000_000_000_000
+        payload = {"original": "x" * 65536}
+        with patch("project._now_us", side_effect=lambda: now), Queue(db) as queue:
+            task = queue.enqueue(payload, "original")
+            owner = None if operation == "enqueue" else queue.claim("original", 10)
+            if operation in ("claim", "reclaim_expired"):
+                now = owner["lease_until_us"]
+
+        def snapshot():
+            with closing(sqlite3.connect(db)) as conn:
+                rows = conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
+                sequence = conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
+                require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        f"{operation}: SQLite integrity failed")
+                return json.loads(json.dumps([rows, sequence]))
+
+        before = snapshot()
+        disk_before = hashlib.sha256(db.read_bytes()).hexdigest()
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(ROOT / "selfcheck.py"), "--transaction-worker",
+             str(db), str(marker), operation, str(now), str(task),
+             str(owner["token"] if owner else 0)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            wait_for([marker], [proc])
+            require(json.loads(marker.read_text(encoding="utf-8")) != before,
+                    f"{operation}: no uncommitted mutation")
+            proc.kill()
+            stdout, stderr = proc.communicate(timeout=5)
+            require(proc.returncode != 0, f"writer not killed: {stdout} {stderr}")
+            with Path(str(db) + "-journal").open("rb") as stream:
+                require(stream.read(8) == bytes.fromhex("d9d505f920a163d7"),
+                        f"{operation}: no valid hot journal header")
+            require(hashlib.sha256(db.read_bytes()).hexdigest() != disk_before,
+                    f"{operation}: dirty pages never reached database file")
+            require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
+            with patch("project._now_us", side_effect=lambda: now), Queue(db) as queue:
+                require(queue.enqueue(payload, "original") == task, "original key lost")
+                expect_value_error(lambda: queue.enqueue({"different": True}, "original"))
+                if operation == "enqueue":
+                    new = queue.enqueue({"new": "x" * 65536}, "new")
+                    require(new == task + 1, "killed enqueue consumed ID/key")
+                    require(queue.enqueue({"new": "x" * 65536}, "new") == new,
+                            "retried enqueue duplicated")
+                    for expected in (task, new):
+                        claim = queue.claim("drain", 10)
+                        require(claim["task_id"] == expected and claim["token"] == 1,
+                                "killed enqueue changed FIFO/token")
+                        require(queue.ack(expected, claim["token"]), "drain ack rejected")
+                elif operation == "ack":
+                    require(queue.ack(task, owner["token"]), "killed ack lost ownership")
+                else:
+                    if operation == "nack":
+                        require(queue.nack(task, owner["token"]), "killed nack lost ownership")
+                    if operation == "reclaim_expired":
+                        require(queue.reclaim_expired() == 1 and queue.reclaim_expired() == 0,
+                                "killed reclaim lost expired lease/count")
+                    claim = queue.claim("retry", 10)
+                    require(claim["task_id"] == task and claim["payload"] == payload
+                            and claim["token"] == owner["token"] + 1,
+                            "killed transaction lost payload or consumed token")
+                    require(not queue.ack(task, owner["token"])
+                            and not queue.nack(task, owner["token"]), "old token accepted")
+                    require(queue.ack(task, claim["token"]), "recovered owner ack rejected")
+                require(queue.claim("empty", 10) is None, "crash duplicated work")
+            with Queue(db) as restarted:
+                require(restarted.enqueue(payload, "original") == task, "restart lost key")
+                require(restarted.claim("restart", 10) is None, "restart resurrected work")
+            results[operation] = {"worker_exit_code": proc.returncode, "hot_journal": True,
+                                  "dirty_database_pages": True, "snapshot_restored": True,
+                                  "retry_and_restart": True}
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+    return {"operations": results, "scope": "five pre-COMMIT kills; DELETE journal; not power loss"}
+
+
 def main():
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
         for check in (basic, expiration, crash_restart, concurrency, lock_contention,
-                      commit_contention, clock_jumps, state_machine, malformed, cli):
+                      commit_contention, transaction_crash, clock_jumps, state_machine, malformed, cli):
             start = time.perf_counter()
             detail = check(folder)
             results["checks"].append({"name": check.__name__, "status": "passed",
@@ -780,6 +893,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker", "--transaction-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())
