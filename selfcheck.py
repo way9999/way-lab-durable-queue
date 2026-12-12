@@ -1141,6 +1141,7 @@ def concurrent_history(folder):
     conflicts = 0
     seeds = (230261213, 230261214, 230261215)
     ordered_edges = 0
+    skewed_batches = 0
     try:
         for _ in range(3):
             workers.append(subprocess.Popen(
@@ -1210,8 +1211,18 @@ def concurrent_history(folder):
                     # Guarantee fresh keys beyond the initial duplicate race.
                     if offset in (4, 8):
                         calls[0] = ("enqueue", [payload, f"seed-{seed}-fresh-{offset}"])
-            for proc, (op, args) in zip(workers, calls):
-                proc.stdin.write(json.dumps({"op": op, "args": args, "now": now}) + "\n")
+            # Worker-local UTC is not an ordering clock. In particular, a later
+            # transaction may sample an earlier UTC and revive an unreclaimed lease.
+            times = [now] * 3
+            if batch == 5:
+                times = [now + 1, now, now - 1]
+            elif batch >= 8:
+                shifts = [-1, 0, 1]
+                rng.shuffle(shifts)
+                times = [now + shift for shift in shifts]
+            skewed_batches += len(set(times)) > 1
+            for proc, (op, args), sampled in zip(workers, calls, times):
+                proc.stdin.write(json.dumps({"op": op, "args": args, "now": sampled}) + "\n")
                 proc.stdin.flush()
             for proc in workers:
                 require(proc.stdout.readline().strip() == "armed", "history worker did not arm")
@@ -1262,8 +1273,8 @@ def concurrent_history(folder):
                         "history completed key lost")
         return {"processes": 3, "batches": len(histories), "operations": sum(map(len, histories)),
                 "seeds": seeds, "seeded_batches": 12 * len(seeds), "ordered_edges": ordered_edges,
-                "conflicts": conflicts, "histories": histories,
-                "scope": "eight fixed plus 36 seeded three-call histories; real-time edges and persisted state; not exhaustive"}
+                "skewed_batches": skewed_batches, "conflicts": conflicts, "histories": histories,
+                "scope": "44 three-call histories; 37 with distinct worker UTC; real-time edges and persisted state; not exhaustive"}
     finally:
         for proc in workers:
             if proc.poll() is None:
