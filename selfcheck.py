@@ -1295,13 +1295,24 @@ def commit_retry_history(folder):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         for proc in workers:
             require(proc.stdout.readline().strip() == "ready", "COMMIT history worker startup failed")
-        for operation in ("ack", "nack"):
+        for operation in ("ack", "nack", "enqueue", "claim", "reclaim_expired"):
             now = base + len(histories) * 10_000_000
             with Queue(db) as queue:
                 task = call(queue, "enqueue", [{"history": operation}, operation], now)
                 owner = call(queue, "claim", ["original", 1], now)
+                if operation in ("claim", "reclaim_expired"):
+                    call(queue, "enqueue", [{"follower": operation}, f"{operation}-follower"], now)
             deadline = owner["lease_until_us"]
             args = [task, owner["token"]]
+            if operation == "enqueue":
+                args = [{"retry": 1}, "enqueue-retry"]
+            elif operation == "claim":
+                args = ["replacement", 1]
+            elif operation == "reclaim_expired":
+                args = []
+            failed_times = ([deadline - 3, deadline - 2, deadline - 1]
+                            if operation in ("ack", "nack", "enqueue")
+                            else [deadline, deadline + 1, deadline + 2])
             marker = folder / f"history-{operation}-reader"
             gate = folder / f"history-{operation}-release"
             reader = subprocess.Popen(
@@ -1311,8 +1322,7 @@ def commit_retry_history(folder):
             try:
                 wait_for([marker], [reader])
                 before = json.loads(reader.stdout.readline())
-                failed = batch([(operation, args)] * 3,
-                               [deadline - 3, deadline - 2, deadline - 1], busy=True, serial=True)
+                failed = batch([(operation, args)] * 3, failed_times, busy=True, serial=True)
                 require(all(h.get("error") == "SQLITE_BUSY" for h in failed),
                         "COMMIT history did not fail all three writes")
                 gate.touch()
@@ -1326,6 +1336,30 @@ def commit_retry_history(folder):
                 if reader.poll() is None:
                     reader.kill()
                 reader.communicate(timeout=5)
+            if operation in ("enqueue", "claim", "reclaim_expired"):
+                if operation == "enqueue":
+                    retries = batch([("enqueue", [{"retry": value}, "enqueue-retry"])
+                                     for value in (1, 1, 2)],
+                                    [deadline - 1, deadline, deadline + 1])
+                    ids = [h["result"] for h in retries if "result" in h]
+                    require(ids and set(ids) == {task + 1}
+                            and any(h.get("error") == "ValueError" for h in retries),
+                            "enqueue rollback consumed ID/key or lost conflicting-key rejection")
+                else:
+                    batch([(operation, args), ("claim", ["competitor", 1]),
+                           ("reclaim_expired", [])], [deadline, deadline + 1, deadline - 1])
+                # Consumer drain checks FIFO, rolled-back reclamation and every token.
+                now = max([deadline] + [t["deadline"] for t in model.tasks
+                                        if t["state"] == "leased"]) + 1
+                with Queue(db) as queue:
+                    while (delivery := call(queue, "claim", ["drain", 1], now)) is not None:
+                        call(queue, "ack", [delivery["task_id"], delivery["token"]], now)
+                stale = [task, owner["token"]]
+                fenced = batch([("ack", stale), ("nack", stale), ("reclaim_expired", [])],
+                               [deadline - 1, deadline - 2, deadline - 3], serial=True)
+                require(fenced[0].get("result") is False and fenced[1].get("result") is False,
+                        "new-operation retry revived drained ownership after UTC rollback")
+                continue
             batch([(operation, args), ("claim", ["replacement", 1]), ("reclaim_expired", [])],
                   [deadline - 1, deadline, deadline + 1])
             # Advance past any competitor lease, then roll old workers back before
@@ -1350,12 +1384,13 @@ def commit_retry_history(folder):
         with Queue(db) as restarted:
             for key, task in model.keys.items():
                 call(restarted, "enqueue", [task["payload"], key], now)
+                expect_value_error(lambda: restarted.enqueue(["conflict", task["payload"]], key))
             require(call(restarted, "claim", ["restart-empty", 1], now) is None,
                     "COMMIT history restart resurrected work")
-        return {"processes": 3, "shared_reader_processes": 2, "batches": len(histories),
-                "operations": sum(map(len, histories)), "commit_busy_rollbacks": 6,
+        return {"processes": 3, "shared_reader_processes": 5, "batches": len(histories),
+                "operations": sum(map(len, histories)), "commit_busy_rollbacks": 15,
                 "ordered_edges": ordered_edges, "histories": histories,
-                "scope": "ack/nack COMMIT rollback then competing -1/0/+1 us UTC retries; bounded schedules"}
+                "scope": "five-operation COMMIT rollback then mixed worker UTC retries; bounded schedules"}
     finally:
         for proc in workers:
             if proc.poll() is None:
