@@ -1117,15 +1117,13 @@ def transaction_crash(folder):
             require(hashlib.sha256(db.read_bytes()).hexdigest() != disk_before,
                     f"{operation}: dirty pages never reached database file")
             recovery_copy = folder / f"recovery-{operation}.db"
-            if operation in ("enqueue", "claim", "nack"):
-                import shutil
-                shutil.copyfile(db, recovery_copy)
-                shutil.copyfile(str(db) + "-journal", str(recovery_copy) + "-journal")
+            import shutil
+            shutil.copyfile(db, recovery_copy)
+            shutil.copyfile(str(db) + "-journal", str(recovery_copy) + "-journal")
             require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
             # Preserve an unrecovered copy for mixed-consumer recovery, while
             # retaining every original single-connection rollback/retry assertion.
-            mixed = (hot_recovery_history(folder, operation, before, now)
-                     if operation in ("enqueue", "claim", "nack") else None)
+            mixed = hot_recovery_history(folder, operation, before, now)
             with queue_clock(lambda: now), Queue(db) as queue:
                 require(queue.enqueue(payload, "original") == task, "original key lost")
                 expect_value_error(lambda: queue.enqueue({"different": True}, "original"))
@@ -1395,7 +1393,8 @@ def hot_recovery_history(folder, operation, before, now):
             batch([("claim", [f"recovered-{i}", 1]) for i in range(3)], [now - 1, now, now + 1])
         else:
             deadline = owner["lease_until_us"]
-            batch([("nack", [1, 1]), ("claim", ["replacement", 1]), ("reclaim_expired", [])],
+            finish = "ack" if operation == "ack" else "nack"
+            batch([(finish, [1, 1]), ("claim", ["replacement", 1]), ("reclaim_expired", [])],
                   [deadline - 1, deadline, deadline + 1])
         batch([("enqueue", [{"recovery": value}, "recovery-key"]) for value in (1, 1, 2)],
               [now - 1, now, now + 1])
