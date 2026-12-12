@@ -4,11 +4,9 @@ from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
-import random
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 
 import project
@@ -63,6 +61,22 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
+    if mode == "--history-worker":
+        with Queue(db) as queue:
+            print("ready", flush=True)
+            for line in sys.stdin:
+                request = json.loads(line)
+                print("armed", flush=True)
+                require(sys.stdin.readline().strip() == "go", "history gate missing")
+                with queue_clock(lambda: request["now"]):
+                    start = time.monotonic_ns()
+                    try:
+                        result = {"result": getattr(queue, request["op"])(*request["args"])}
+                    except ValueError:
+                        result = {"error": "ValueError"}
+                    end = time.monotonic_ns()
+                print(json.dumps({**request, **result, "start": start, "end": end}), flush=True)
+        return 0
     if mode == "--response-worker":
         operation, now, task, token, effects = args[3:]
         with queue_clock(lambda: int(now)), Queue(db) as queue:
@@ -93,9 +107,8 @@ def child(args):
                     return
                 rows = queue._db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
                 sequence = queue._db.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
-                pending = Path(marker + ".tmp")
-                pending.write_text(json.dumps([rows, sequence]), encoding="utf-8")
-                pending.replace(marker)
+                print(hashlib.sha256(json.dumps([rows, sequence]).encode("utf-8")).hexdigest(), flush=True)
+                Path(marker).touch()
                 # SQL updates finished; COMMIT has not executed. Parent kills us.
                 while True:
                     time.sleep(1)
@@ -115,9 +128,10 @@ def child(args):
             conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
             sequence = conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
-            pending = Path(marker + ".tmp")
-            pending.write_text(json.dumps([rows, sequence]), encoding="utf-8")
-            pending.replace(marker)
+            # Flush the snapshot before readiness; no cross-process file open
+            # can race Windows rename-handle closure.
+            print(json.dumps([rows, sequence]), flush=True)
+            Path(marker).touch()
             wait_for([Path(args[3])])
             conn.execute("ROLLBACK")
         return 0
@@ -129,17 +143,15 @@ def child(args):
             time.sleep(0.12)
             before_unlock = time.time_ns() // 1_000
             conn.execute("ROLLBACK")
-            pending = Path(marker + ".released.tmp")
-            pending.write_text(str(before_unlock), encoding="utf-8")
-            pending.replace(marker + ".released")
+            print(before_unlock, flush=True)
+            Path(marker + ".released").touch()
         return 0
     with Queue(db) as queue:
         if mode == "--crash-worker":
             claim = queue.claim("doomed", 0.20)
             require(claim is not None, "crash worker needs a task")
-            pending = Path(marker + ".tmp")
-            pending.write_text(json.dumps(claim), encoding="utf-8")
-            pending.replace(marker)
+            print(json.dumps(claim), flush=True)
+            Path(marker).touch()
             # Parent kills this real process, never allowing ack or graceful teardown.
             while True:
                 time.sleep(1)
@@ -171,7 +183,7 @@ def race(folder, db, action, workers=6):
             markers.append(marker)
             outputs.append(output)
             processes.append(subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--race", str(db),
+                [sys.executable, "-S", "-B", str(Path(__file__).resolve()), "--race", str(db),
                  str(marker), str(gate), str(output), f"worker-{i}", action],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ))
@@ -258,12 +270,12 @@ def crash_restart(folder):
     with Queue(db) as queue:
         task = queue.enqueue({"recover": True}, "crash")
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--crash-worker", str(db), str(marker)],
+        [sys.executable, "-S", "-B", str(Path(__file__).resolve()), "--crash-worker", str(db), str(marker)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         wait_for([marker], [proc])
-        claimed = json.loads(marker.read_text(encoding="utf-8"))
+        claimed = json.loads(proc.stdout.readline())
         proc.kill()
         stdout, stderr = proc.communicate(timeout=5)
         require(proc.returncode != 0, f"worker not forcibly terminated: {stdout} {stderr}")
@@ -330,7 +342,7 @@ def lock_contention(folder):
             gate = folder / f"{scenario}-release"
             released = Path(str(marker) + ".released")
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "selfcheck.py"), "--lock-worker",
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"), "--lock-worker",
                  str(db), str(marker), str(gate)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
@@ -347,7 +359,7 @@ def lock_contention(folder):
                     elapsed = time.perf_counter() - start
                     queue._db.set_trace_callback(None)
                     wait_for([released])
-                    lower_bound = int(released.read_text(encoding="utf-8"))
+                    lower_bound = int(proc.stdout.readline())
                     require(claim["task_id"] == task and claim["token"] == 1,
                             "waiting claim lost task or changed token twice")
                     require(claim["lease_until_us"] >= lower_bound + 10_000_000,
@@ -478,11 +490,16 @@ def malformed(folder):
 
 
 def cli(folder):
+    import os
+
+    # The wire protocol is UTF-8 even when Python's text stdin is not.
+    encoding_env = dict(os.environ, PYTHONIOENCODING="cp1252:strict", PYTHONUTF8="0")
     db = folder / "cli.db"
 
     def invoke(request, code=0):
-        proc = subprocess.run([sys.executable, str(ROOT / "project.py"), str(db)],
-                              input=request, capture_output=True, text=True, timeout=5)
+        proc = subprocess.run([sys.executable, "-S", "-B", str(ROOT / "project.py"), str(db)],
+                              input=request.encode("utf-8"), capture_output=True,
+                              env=encoding_env, timeout=10)
         require(proc.returncode == code, f"CLI exit {proc.returncode}: {proc.stdout} {proc.stderr}")
         require(not proc.stderr, f"CLI emitted unexpected stderr: {proc.stderr}")
         response = json.loads(proc.stdout)
@@ -502,7 +519,7 @@ def cli(folder):
         invoke(request, 2)
     unicode_task = invoke(r'{"op":"enqueue","payload":"\ud83d\ude00","idempotency_key":"unicode"}')["result"]
     require(invoke(json.dumps({"op": "enqueue", "payload": "\U0001f600",
-                                "idempotency_key": "unicode"}))["result"]
+                                "idempotency_key": "unicode"}, ensure_ascii=False))["result"]
             == unicode_task, "CLI escaped Unicode idempotency")
     unicode_claim = invoke('{"op":"claim","worker":"unicode","lease_seconds":10}')["result"]
     require(unicode_claim["task_id"] == unicode_task and unicode_claim["payload"] == "\U0001f600",
@@ -511,6 +528,18 @@ def cli(folder):
                                "token": unicode_claim["token"]}))["result"], "CLI Unicode ack")
     enqueue = '{"op":"enqueue","payload":{"cli":true},"idempotency_key":"cli"}'
     task = invoke(enqueue)["result"]
+    invalid_bytes = subprocess.run(
+        [sys.executable, "-S", "-B", str(ROOT / "project.py"), str(db)],
+        input=b'{"op":"enqueue","payload":false,"idempotency_key":"bad-bytes"}\xff',
+        capture_output=True, env=encoding_env, timeout=10)
+    require(invalid_bytes.returncode == 2 and not invalid_bytes.stderr,
+            "invalid UTF-8 CLI input must return a structured error")
+    byte_error = json.loads(invalid_bytes.stdout.decode("utf-8"))
+    require(not byte_error["ok"] and byte_error["error"]["type"] == "UnicodeDecodeError",
+            "invalid UTF-8 CLI input error envelope changed")
+    with closing(sqlite3.connect(db)) as conn:
+        require(conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task,)).fetchone()
+                == ("pending",), "invalid UTF-8 input changed the existing task")
     require(invoke(enqueue)["result"] == task, "CLI duplicate enqueue")
     invoke('{"op":"enqueue","payload":false,"idempotency_key":"cli"}', 2)
     claim = invoke('{"op":"claim","worker":"cli","lease_seconds":10}')["result"]
@@ -526,7 +555,8 @@ def cli(folder):
     require(invoke('{"op":"claim","worker":"empty","lease_seconds":1}')["result"] is None,
             "CLI empty claim must return null")
     require(invoke('{"op":"reclaim_expired"}')["result"] == 0, "CLI reclaim count")
-    return {"malformed_requests_rejected": len(invalid), "all_operations": "ok"}
+    return {"malformed_requests_rejected": len(invalid), "all_operations": "ok",
+            "invalid_utf8_rejected": 1, "existing_task_preserved": True}
 
 
 class QueueOracle:
@@ -588,6 +618,8 @@ class QueueOracle:
 
 
 def state_machine(folder):
+    import random
+
     seed = 720261213
     counts = {"operations": 0, "restarts": 0, "conflicts": 0, "claims": 0}
     for trace_number in range(6):
@@ -746,14 +778,14 @@ def commit_contention(folder):
             else:
                 attempt = lambda: getattr(queue, operation)(task, owner["token"])
             proc = subprocess.Popen(
-                [sys.executable, "-B", str(ROOT / "selfcheck.py"), "--read-worker",
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"), "--read-worker",
                  str(db), str(marker), str(gate)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             statements = []
             try:
                 wait_for([marker], [proc])
-                before = json.loads(marker.read_text(encoding="utf-8"))
+                before = json.loads(proc.stdout.readline())
                 require(queue._db.execute("PRAGMA journal_mode").fetchone()[0] == "delete",
                         "COMMIT contention requires rollback journal")
                 queue._db.execute("PRAGMA busy_timeout=30")
@@ -848,14 +880,14 @@ def transaction_crash(folder):
         before = snapshot()
         disk_before = hashlib.sha256(db.read_bytes()).hexdigest()
         proc = subprocess.Popen(
-            [sys.executable, "-B", str(ROOT / "selfcheck.py"), "--transaction-worker",
+            [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"), "--transaction-worker",
              str(db), str(marker), operation, str(now), str(task),
              str(owner["token"] if owner else 0)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             wait_for([marker], [proc])
-            require(json.loads(marker.read_text(encoding="utf-8")) != before,
+            require(proc.stdout.readline().strip() != hashlib.sha256(json.dumps(before).encode("utf-8")).hexdigest(),
                     f"{operation}: no uncommitted mutation")
             proc.kill()
             stdout, stderr = proc.communicate(timeout=5)
@@ -917,15 +949,15 @@ def lost_response(folder):
     def terminate(operation, db, task=0, token=0, effects="unused"):
         marker = folder / f"response-{operation}.ready"
         proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--response-worker",
+            [sys.executable, "-S", "-B", str(Path(__file__).resolve()), "--response-worker",
              str(db), str(marker), operation, str(base), str(task), str(token), str(effects)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             wait_for([marker], [proc])
-            require(marker.read_text(encoding="utf-8") == "committed", "missing commit barrier")
             proc.kill()
             stdout, stderr = proc.communicate(timeout=5)
+            require(marker.read_text(encoding="utf-8") == "committed", "missing commit barrier")
             require(proc.returncode != 0, "response worker exited normally")
             require(stdout == "" and stderr == "", f"unexpected worker response: {stdout} {stderr}")
             exits[operation] = proc.returncode
@@ -999,19 +1031,219 @@ def lost_response(folder):
             "scope": "three real post-commit kills; separate synthetic effect store; controlled UTC"}
 
 
+def resource_fencing(folder):
+    """Task-local generations cannot fence writes to a shared external resource."""
+    base = 1_700_000_000_000_000
+    db = folder / "resource-queue.db"
+    effects = folder / "resource-effects.db"
+    now = [base]
+    with queue_clock(lambda: now[0]), Queue(db) as queue:
+        first = queue.enqueue({"resource": "shared", "value": "older"}, "resource-a")
+        second = queue.enqueue({"resource": "shared", "value": "newer"}, "resource-b")
+        for generation in (1, 2):
+            claim = queue.claim("retry-a", 10)
+            require(claim["task_id"] == first and claim["token"] == generation,
+                    "first task generation or FIFO changed")
+            require(queue.nack(first, generation), "setup nack rejected")
+        older = queue.claim("old-owner", 10)
+        newer = queue.claim("new-owner", 20)
+        require(older == {"task_id": first, "payload": {"resource": "shared", "value": "older"},
+                          "token": 3, "lease_until_us": base + 10_000_000}, "older claim changed")
+        require(newer == {"task_id": second, "payload": {"resource": "shared", "value": "newer"},
+                          "token": 1, "lease_until_us": base + 20_000_000}, "newer claim changed")
+        with closing(sqlite3.connect(effects)) as conn:
+            with conn:
+                conn.execute("CREATE TABLE resources(name TEXT PRIMARY KEY, token INTEGER, value TEXT)")
+                conn.executemany("INSERT INTO resources VALUES (?, 0, 'initial')",
+                                 [(name,) for name in ("strict", "delayed", "equal-strict", "equal-inclusive")])
+
+            def write(name, token, value, inclusive=False):
+                # Deliberately insufficient external policy: compare task token
+                # as if it were a global resource version, in an atomic UPDATE.
+                comparator = "<=" if inclusive else "<"
+                with conn:
+                    return conn.execute(
+                        f"UPDATE resources SET token = ?, value = ? WHERE name = ? AND token {comparator} ?",
+                        (token, value, name, token)).rowcount == 1
+
+            require(write("strict", older["token"], "older"), "initial strict write rejected")
+            require(write("equal-strict", 1, "older"), "initial equal strict write rejected")
+            require(write("equal-inclusive", 1, "older", True), "initial inclusive write rejected")
+            now[0] = older["lease_until_us"]
+            require(queue.ack(first, 3) is False and queue.nack(first, 3) is False,
+                    "expired owner mutated queue at deadline")
+            require(write("strict", newer["token"], "newer") is False,
+                    "task token unexpectedly behaved as a global increasing version")
+            require(write("equal-strict", newer["token"], "newer") is False,
+                    "strict comparator unexpectedly accepted equal task generations")
+            require(write("equal-inclusive", newer["token"], "newer", True), "inclusive new write rejected")
+            require(write("equal-inclusive", 1, "stale", True), "inclusive policy did not admit stale equal token")
+            require(write("delayed", newer["token"], "newer"), "first observed write rejected")
+            require(write("delayed", older["token"], "stale"), "expected stale higher task token accepted")
+            require(queue.ack(second, newer["token"]), "valid second task ack rejected")
+    with closing(sqlite3.connect(effects)) as conn:
+        rows = conn.execute("SELECT * FROM resources ORDER BY name").fetchall()
+    require(rows == [("delayed", 3, "stale"), ("equal-inclusive", 1, "stale"),
+                     ("equal-strict", 1, "older"), ("strict", 3, "older")],
+            "external policy counterexamples did not persist")
+    with queue_clock(lambda: base + 10_000_000), Queue(db) as queue:
+        require(queue.enqueue({"resource": "shared", "value": "newer"}, "resource-b") == second,
+                "completed second task key lost on restart")
+        recovered = queue.claim("recovery", 10)
+        require(recovered["task_id"] == first and recovered["token"] == 4,
+                "first task did not retain its own fencing sequence")
+        require(queue.ack(first, 3) is False and queue.nack(first, 1) is False,
+                "stale task generations accepted after restart")
+        require(queue.ack(first, 4) and queue.claim("empty", 10) is None, "recovery failed to drain")
+    return {"tasks": 2, "shared_resources": 1, "older_task_token": 3, "newer_task_token": 1,
+            "valid_writes_rejected": 2, "stale_writes_accepted": 2,
+            "queue_stale_ownership_rejected": True,
+            "scope": "synthetic external policies; task-local tokens are not resource versions"}
+
+
+def history_matches(model, history, snapshot):
+    """Enumerate only three-call orders, preserving non-overlapping real-time edges."""
+    from copy import deepcopy
+    from itertools import permutations
+
+    for order in permutations(range(len(history))):
+        positions = {index: position for position, index in enumerate(order)}
+        if any(a["end"] < b["start"] and positions[i] > positions[j]
+               for i, a in enumerate(history) for j, b in enumerate(history)):
+            continue
+        candidate = deepcopy(model)
+        for index in order:
+            call = history[index]
+            try:
+                expected = {"result": candidate.apply(call["op"], call["args"], call["now"])}
+            except ValueError:
+                expected = {"error": "ValueError"}
+            actual = {key: call[key] for key in ("result", "error") if key in call}
+            if QueueOracle.identity(actual) != QueueOracle.identity(expected):
+                break
+        else:
+            state = [[t["task_id"], t["payload"], t["state"], t["token"], t["deadline"]]
+                     for t in candidate.tasks]
+            if QueueOracle.identity(state) == QueueOracle.identity(snapshot):
+                return candidate
+    return None
+
+
+def concurrent_history(folder):
+    """Persistent real processes; independent bounded linearizability oracle."""
+    db = folder / "history.db"
+    model = QueueOracle()
+    workers = []
+    now = 1_700_000_000_000_000
+    histories = []
+    conflicts = 0
+    try:
+        for _ in range(3):
+            workers.append(subprocess.Popen(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+                 "--history-worker", str(db), "unused"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        for proc in workers:
+            require(proc.stdout.readline().strip() == "ready", "history worker startup failed")
+        for batch in range(8):
+            if batch == 0:
+                calls = [("enqueue", [{"v": v}, "shared"]) for v in (1, 1, 2)]
+            elif batch == 1:
+                calls = [("claim", [f"owner-{i}", 1]) for i in range(3)]
+            elif batch == 2:
+                calls = [("ack", [1, 1]), ("nack", [1, 1]),
+                         ("enqueue", [model.tasks[0]["payload"], "shared"])]
+            elif batch == 3:
+                calls = [("enqueue", [{"fresh": i}, f"fresh-{i}"]) for i in range(3)]
+            elif batch == 4:
+                calls = [("claim", [f"fresh-owner-{i}", 1]) for i in range(3)]
+            elif batch == 5:
+                leased = next(t for t in model.tasks if t["state"] == "leased")
+                now = leased["deadline"]
+                calls = [("reclaim_expired", []), ("claim", ["replacement", 1]),
+                         ("ack", [leased["task_id"], leased["token"]])]
+            elif batch == 6:
+                leased = next(t for t in model.tasks if t["state"] == "leased")
+                calls = [("nack", [leased["task_id"], leased["token"]]),
+                         ("claim", ["competitor", 1]),
+                         ("ack", [leased["task_id"], leased["token"] - 1])]
+            else:
+                calls = [("enqueue", [{"v": 3}, "shared"]),
+                         ("ack", [1, 1]), ("reclaim_expired", [])]
+            for proc, (op, args) in zip(workers, calls):
+                proc.stdin.write(json.dumps({"op": op, "args": args, "now": now}) + "\n")
+                proc.stdin.flush()
+            for proc in workers:
+                require(proc.stdout.readline().strip() == "armed", "history worker did not arm")
+            for proc in workers:
+                proc.stdin.write("go\n")
+                proc.stdin.flush()
+            history = [json.loads(proc.stdout.readline()) for proc in workers]
+            with closing(sqlite3.connect(db)) as conn:
+                snapshot = [[task, json.loads(payload), state, token, deadline]
+                            for task, payload, state, token, deadline in conn.execute(
+                                "SELECT task_id,payload_json,state,token,lease_until_us "
+                                "FROM tasks ORDER BY task_id")]
+            matched = history_matches(model, history, snapshot)
+            require(matched is not None, f"no legal serialization: {history!r}; {snapshot!r}")
+            model = matched
+            conflicts += sum("error" in call for call in history)
+            histories.append(history)
+        for proc in workers:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            require(proc.returncode == 0 and not proc.stderr.read(), "history worker failed")
+        # Restart and drain through consumers, comparing every result to the model.
+        now += 1_000_000
+        with queue_clock(lambda: now), Queue(db) as queue:
+            while True:
+                expected = model.apply("claim", ["drain", 1], now)
+                actual = queue.claim("drain", 1)
+                require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                        "history restart/drain claim mismatch")
+                if actual is None:
+                    break
+                args = [actual["task_id"], actual["token"]]
+                require(queue.ack(*args) == model.apply("ack", args, now), "history drain ack")
+            for key, task in model.keys.items():
+                require(queue.enqueue(task["payload"], key) == task["task_id"],
+                        "history completed key lost")
+        return {"processes": 3, "batches": len(histories), "operations": 24,
+                "conflicts": conflicts, "histories": histories,
+                "scope": "eight three-call histories; real-time edges and persisted state; not exhaustive"}
+    finally:
+        for proc in workers:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+
+
 def main():
+    from concurrent.futures import ThreadPoolExecutor
+    import tempfile
+
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
+    def measured(check, folder):
+        start = time.perf_counter()
+        detail = check(folder)
+        return {"name": check.__name__, "status": "passed",
+                "seconds": round(time.perf_counter() - start, 6), "measurements": detail}
+
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
-        for check in (basic, expiration, crash_restart, concurrency, lock_contention,
-                      commit_contention, transaction_crash, lost_response, clock_jumps,
-                      state_machine, malformed, cli):
-            start = time.perf_counter()
-            detail = check(folder)
-            results["checks"].append({"name": check.__name__, "status": "passed",
-                                       "seconds": round(time.perf_counter() - start, 6),
-                                       "measurements": detail})
+        # CLI uses its own database and subprocess clocks. Keep every in-process
+        # Queue/clock check on this thread; only CLI can safely overlap them.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            cli_result = executor.submit(measured, cli, folder)
+            for check in (basic, expiration, crash_restart, concurrency, lock_contention,
+                          commit_contention, transaction_crash, lost_response, resource_fencing,
+                          clock_jumps, state_machine, concurrent_history, malformed):
+                results["checks"].append(measured(check, folder))
+            results["checks"].append(cli_result.result())
     results["status"] = "passed"
     results["seconds"] = round(time.perf_counter() - total, 6)
     print(json.dumps(results, ensure_ascii=True, indent=2))
@@ -1020,6 +1252,6 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker",
-                                           "--transaction-worker", "--response-worker"):
+                                           "--transaction-worker", "--response-worker", "--history-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())

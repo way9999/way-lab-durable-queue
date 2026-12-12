@@ -247,7 +247,7 @@ def main(argv=None):
     parser.add_argument("database", help="SQLite database file (parent directory must exist)")
     args = parser.parse_args(argv)
     try:
-        op, kwargs = _request(sys.stdin.read())
+        op, kwargs = _request(sys.stdin.buffer.read().decode("utf-8"))
         with Queue(args.database) as queue:
             result = getattr(queue, op)(**kwargs)
         response = {"ok": True, "result": result}
