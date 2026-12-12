@@ -1131,12 +1131,16 @@ def history_matches(model, history, snapshot):
 
 def concurrent_history(folder):
     """Persistent real processes; independent bounded linearizability oracle."""
+    import random
+
     db = folder / "history.db"
     model = QueueOracle()
     workers = []
     now = 1_700_000_000_000_000
     histories = []
     conflicts = 0
+    seeds = (230261213, 230261214, 230261215)
+    ordered_edges = 0
     try:
         for _ in range(3):
             workers.append(subprocess.Popen(
@@ -1145,7 +1149,7 @@ def concurrent_history(folder):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         for proc in workers:
             require(proc.stdout.readline().strip() == "ready", "history worker startup failed")
-        for batch in range(8):
+        for batch in range(8 + 12 * len(seeds)):
             if batch == 0:
                 calls = [("enqueue", [{"v": v}, "shared"]) for v in (1, 1, 2)]
             elif batch == 1:
@@ -1167,18 +1171,65 @@ def concurrent_history(folder):
                 calls = [("nack", [leased["task_id"], leased["token"]]),
                          ("claim", ["competitor", 1]),
                          ("ack", [leased["task_id"], leased["token"] - 1])]
-            else:
+            elif batch == 7:
                 calls = [("enqueue", [{"v": 3}, "shared"]),
                          ("ack", [1, 1]), ("reclaim_expired", [])]
+            else:
+                offset = (batch - 8) % 12
+                seed = seeds[(batch - 8) // 12]
+                if offset == 0:
+                    rng = random.Random(seed)
+                leased = [t for t in model.tasks if t["state"] == "leased"]
+                if leased:
+                    now = rng.choice(leased)["deadline"] + (-1, 0, 1)[offset % 3]
+                else:
+                    now += rng.choice((-1_000_000, 0, 1_000_000))
+                key = f"seed-{seed}-{rng.randrange(3)}"
+                payload = rng.choice((None, 1, 1.0, True, {"seed": seed, "v": [0.0, -0.0]}))
+                if offset == 0:
+                    calls = [("enqueue", [payload, key])] * 2 + [("enqueue", [[payload], key])]
+                elif offset == 1:
+                    calls = [("claim", [f"seed-owner-{i}", rng.choice((0.000001, 0.25, 1, 3))])
+                             for i in range(3)]
+                else:
+                    calls = []
+                    for i in range(3):
+                        op = rng.choice(("enqueue", "claim", "ack", "nack", "reclaim_expired"))
+                        if op == "enqueue":
+                            chosen = rng.choice(list(model.keys))
+                            value = model.keys[chosen]["payload"] if rng.randrange(2) else payload
+                            args = [value, chosen]
+                        elif op == "claim":
+                            args = [f"mixed-{i}", rng.choice((0.000001, 0.25, 1, 3))]
+                        elif op in ("ack", "nack"):
+                            task = rng.choice(model.tasks)
+                            args = [task["task_id"], max(1, task["token"] + rng.choice((-1, 0, 1)))]
+                        else:
+                            args = []
+                        calls.append((op, args))
+                    # Guarantee fresh keys beyond the initial duplicate race.
+                    if offset in (4, 8):
+                        calls[0] = ("enqueue", [payload, f"seed-{seed}-fresh-{offset}"])
             for proc, (op, args) in zip(workers, calls):
                 proc.stdin.write(json.dumps({"op": op, "args": args, "now": now}) + "\n")
                 proc.stdin.flush()
             for proc in workers:
                 require(proc.stdout.readline().strip() == "armed", "history worker did not arm")
-            for proc in workers:
+            order = list(range(3))
+            if batch >= 8:
+                rng.shuffle(order)
+            history = [None] * 3
+            for position, index in enumerate(order):
+                proc = workers[index]
                 proc.stdin.write("go\n")
                 proc.stdin.flush()
-            history = [json.loads(proc.stdout.readline()) for proc in workers]
+                # Alternate overlapping, serial and one-before-two schedules.
+                if batch >= 8 and (offset % 3 == 1 or (offset % 3 == 2 and position == 0)):
+                    history[index] = json.loads(proc.stdout.readline())
+            for index, proc in enumerate(workers):
+                if history[index] is None:
+                    history[index] = json.loads(proc.stdout.readline())
+            ordered_edges += sum(a["end"] < b["start"] for a in history for b in history)
             with closing(sqlite3.connect(db)) as conn:
                 snapshot = [[task, json.loads(payload), state, token, deadline]
                             for task, payload, state, token, deadline in conn.execute(
@@ -1194,7 +1245,7 @@ def concurrent_history(folder):
             proc.wait(timeout=10)
             require(proc.returncode == 0 and not proc.stderr.read(), "history worker failed")
         # Restart and drain through consumers, comparing every result to the model.
-        now += 1_000_000
+        now = max([now] + [t["deadline"] for t in model.tasks if t["state"] == "leased"]) + 1
         with queue_clock(lambda: now), Queue(db) as queue:
             while True:
                 expected = model.apply("claim", ["drain", 1], now)
@@ -1205,12 +1256,14 @@ def concurrent_history(folder):
                     break
                 args = [actual["task_id"], actual["token"]]
                 require(queue.ack(*args) == model.apply("ack", args, now), "history drain ack")
+            require(all(t["state"] == "done" for t in model.tasks), "history drain left live tasks")
             for key, task in model.keys.items():
                 require(queue.enqueue(task["payload"], key) == task["task_id"],
                         "history completed key lost")
-        return {"processes": 3, "batches": len(histories), "operations": 24,
+        return {"processes": 3, "batches": len(histories), "operations": sum(map(len, histories)),
+                "seeds": seeds, "seeded_batches": 12 * len(seeds), "ordered_edges": ordered_edges,
                 "conflicts": conflicts, "histories": histories,
-                "scope": "eight three-call histories; real-time edges and persisted state; not exhaustive"}
+                "scope": "eight fixed plus 36 seeded three-call histories; real-time edges and persisted state; not exhaustive"}
     finally:
         for proc in workers:
             if proc.poll() is None:
