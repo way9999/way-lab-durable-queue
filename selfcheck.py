@@ -52,6 +52,15 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
+    if mode == "--read-worker":
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall()
+            sequence = conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()
+            Path(marker).write_text(json.dumps([rows, sequence]), encoding="utf-8")
+            wait_for([Path(args[3])])
+            conn.execute("ROLLBACK")
+        return 0
     if mode == "--lock-worker":
         with closing(sqlite3.connect(db, isolation_level=None)) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -363,7 +372,11 @@ def malformed(folder):
     cyclic = []
     cyclic.append(cyclic)
     bad_payloads = [float("nan"), float("inf"), {1: "not a JSON key"},
-                    {"nested": [float("-inf")]}, {"set"}, b"bytes", (1, 2), cyclic]
+                    {"nested": [float("-inf")]}, {"set"}, b"bytes", (1, 2), cyclic,
+                    "\ud800", "\udfff", "\ud83d\ude00",
+                    {"nested": ["\ud83d\ude00"]}, {"\ud83d\ude00": "bad"},
+                    {"\U0001f600": "astral", "\ud83d\ude00": "pair"},
+                    {"nested": [{"\ud800": "bad"}]}]
     with Queue(db) as queue:
         for i, payload in enumerate(bad_payloads):
             expect_value_error(lambda p=payload, i=i: queue.enqueue(p, f"bad-{i}"))
@@ -383,6 +396,21 @@ def malformed(folder):
         claim = queue.claim("worker", 10)
         require(claim["task_id"] == task and queue.ack(task, claim["token"]),
                 "connection unusable after validation failure")
+        # A valid scalar must neither collide with an explicit surrogate pair nor
+        # lose astral object keys on persistence/restart.
+        scalar = queue.enqueue("\U0001f600", "unicode-scalar")
+        expect_value_error(lambda: queue.enqueue("\ud83d\ude00", "unicode-scalar"))
+        payload = {"\U0001f600": ["\U0001f600", "", "中文"]}
+        nested = queue.enqueue(payload, "unicode-nested")
+    with Queue(db) as queue:
+        require(queue.enqueue("\U0001f600", "unicode-scalar") == scalar,
+                "Unicode idempotency lost after restart")
+        for task_id, expected in ((scalar, "\U0001f600"), (nested, payload)):
+            claim = queue.claim("unicode", 10)
+            require(claim["task_id"] == task_id and claim["payload"] == expected,
+                    "Unicode payload changed across persistence")
+            require(queue.ack(task_id, claim["token"]), "Unicode payload ack rejected")
+        require(queue.claim("empty", 1) is None, "rejected Unicode payload was persisted")
     return {"invalid_payload_shapes": len(bad_payloads), "validation_rollback": "ok"}
 
 
@@ -403,9 +431,21 @@ def cli(folder):
                '{"op":"enqueue","payload":{"x":1,"x":2},"idempotency_key":"bad"}',
                '{"op":"enqueue","payload":null}', '{"op":[]}',
                '{"op":"claim","worker":"x","lease_seconds":true}',
-               '{"op":"reclaim_expired","unexpected":1}', '{"op":"missing"}']
+               '{"op":"reclaim_expired","unexpected":1}', '{"op":"missing"}',
+               r'{"op":"enqueue","payload":"\ud800","idempotency_key":"bad"}',
+               r'{"op":"enqueue","payload":{"nested":[{"\udfff":1}]},"idempotency_key":"bad"}',
+               r'{"op":"enqueue","payload":{"\ud83d\ude00":1,"\ud83d\ude00":2},"idempotency_key":"bad"}']
     for request in invalid:
         invoke(request, 2)
+    unicode_task = invoke(r'{"op":"enqueue","payload":"\ud83d\ude00","idempotency_key":"unicode"}')["result"]
+    require(invoke(json.dumps({"op": "enqueue", "payload": "\U0001f600",
+                                "idempotency_key": "unicode"}))["result"]
+            == unicode_task, "CLI escaped Unicode idempotency")
+    unicode_claim = invoke('{"op":"claim","worker":"unicode","lease_seconds":10}')["result"]
+    require(unicode_claim["task_id"] == unicode_task and unicode_claim["payload"] == "\U0001f600",
+            "CLI valid surrogate escape pair did not decode to a Unicode scalar")
+    require(invoke(json.dumps({"op": "ack", "task_id": unicode_task,
+                               "token": unicode_claim["token"]}))["result"], "CLI Unicode ack")
     enqueue = '{"op":"enqueue","payload":{"cli":true},"idempotency_key":"cli"}'
     task = invoke(enqueue)["result"]
     require(invoke(enqueue)["result"] == task, "CLI duplicate enqueue")
@@ -618,13 +658,116 @@ def input_hashes():
             hashlib.sha256(manifest.read_bytes()).hexdigest()}
 
 
+def commit_contention(folder):
+    """A real shared reader permits BEGIN/UPDATE but prevents COMMIT in DELETE mode."""
+    base = 1_700_000_000_000_000
+    results = {}
+    for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
+        db = folder / f"commit-{operation}.db"
+        marker = folder / f"commit-{operation}-reader"
+        gate = folder / f"commit-{operation}-release"
+        now = [base]
+        with patch("project._now_us", side_effect=lambda: now[0]), Queue(db) as queue:
+            task = queue.enqueue({"commit": operation}, "original")
+            owner = None
+            if operation != "enqueue":
+                owner = queue.claim("original", 10)
+            if operation in ("claim", "reclaim_expired"):
+                now[0] = owner["lease_until_us"]
+            if operation == "enqueue":
+                attempt = lambda: queue.enqueue({"new": True}, "new")
+            elif operation == "claim":
+                attempt = lambda: queue.claim("replacement", 10)
+            elif operation == "reclaim_expired":
+                attempt = queue.reclaim_expired
+            else:
+                attempt = lambda: getattr(queue, operation)(task, owner["token"])
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(ROOT / "selfcheck.py"), "--read-worker",
+                 str(db), str(marker), str(gate)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            statements = []
+            try:
+                wait_for([marker], [proc])
+                before = json.loads(marker.read_text(encoding="utf-8"))
+                require(queue._db.execute("PRAGMA journal_mode").fetchone()[0] == "delete",
+                        "COMMIT contention requires rollback journal")
+                queue._db.execute("PRAGMA busy_timeout=30")
+                queue._db.set_trace_callback(statements.append)
+                start = time.perf_counter()
+                try:
+                    attempt()
+                except sqlite3.OperationalError as exc:
+                    require(exc.sqlite_errorcode == sqlite3.SQLITE_BUSY,
+                            f"{operation}: unexpected COMMIT failure")
+                else:
+                    raise AssertionError(f"{operation}: returned success before blocked COMMIT")
+                elapsed = time.perf_counter() - start
+                queue._db.set_trace_callback(None)
+                require("COMMIT" in statements and "ROLLBACK" in statements,
+                        f"{operation}: did not exercise COMMIT failure and rollback")
+                require(not queue._db.in_transaction, f"{operation}: transaction leaked")
+                gate.write_text("release", encoding="utf-8")
+                stdout, stderr = proc.communicate(timeout=5)
+                require(proc.returncode == 0, f"reader failed: {stdout} {stderr}")
+                with closing(sqlite3.connect(db)) as observer:
+                    after = [observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                             observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+                    require(json.loads(json.dumps(after)) == before,
+                            f"{operation}: failed COMMIT persisted state or consumed an ID/token")
+                queue._db.execute("PRAGMA busy_timeout=5000")
+                retried = attempt()
+                if operation == "enqueue":
+                    require(retried == task + 1, "rolled-back enqueue consumed an ID")
+                    require(queue.enqueue({"new": True}, "new") == retried,
+                            "enqueue retry lost idempotency")
+                    for expected in (task, retried):
+                        claim = queue.claim("drain", 10)
+                        require(claim["task_id"] == expected and claim["token"] == 1,
+                                "enqueue rollback/retry changed FIFO or duplicated delivery")
+                        require(queue.ack(expected, claim["token"]), "drain ack rejected")
+                elif operation == "ack":
+                    require(retried is True and not queue.ack(task, owner["token"]),
+                            "ack retry did not complete original ownership exactly once")
+                else:
+                    if operation == "nack":
+                        require(retried is True, "nack retry rejected original ownership")
+                    elif operation == "reclaim_expired":
+                        require(type(retried) is int and retried == 1
+                                and queue.reclaim_expired() == 0, "reclaim retry lost expired lease")
+                    claim = retried if operation == "claim" else queue.claim("retry", 10)
+                    require(claim["task_id"] == task and claim["token"] == owner["token"] + 1,
+                            f"{operation}: failed COMMIT consumed fencing generation")
+                    require(not queue.ack(task, owner["token"])
+                            and not queue.nack(task, owner["token"]), "stale owner was revived")
+                    require(queue.ack(task, claim["token"]), "retry owner could not ack")
+                require(queue.claim("empty", 10) is None, "COMMIT recovery duplicated work")
+                results[operation] = {"busy_seconds": round(elapsed, 6),
+                                      "rollback_snapshot_unchanged": True, "same_connection_retry": True}
+            finally:
+                queue._db.set_trace_callback(None)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=5)
+        with Queue(db) as restarted:
+            require(restarted.enqueue({"commit": operation}, "original") == task,
+                    "restart lost original idempotency key")
+            if operation == "enqueue":
+                require(restarted.enqueue({"new": True}, "new") == retried,
+                        "restart lost retried enqueue key")
+            require(restarted.claim("restart-empty", 10) is None, "restart resurrected completed task")
+    return {"operations": results, "shared_reader_processes": len(results),
+            "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
+
+
 def main():
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
         for check in (basic, expiration, crash_restart, concurrency, lock_contention,
-                      clock_jumps, state_machine, malformed, cli):
+                      commit_contention, clock_jumps, state_machine, malformed, cli):
             start = time.perf_counter()
             detail = check(folder)
             results["checks"].append({"name": check.__name__, "status": "passed",
@@ -637,6 +780,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())

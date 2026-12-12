@@ -39,7 +39,13 @@ def _payload_json(payload):
 
     def validate(value):
         kind = type(value)
-        if kind in (str, int, bool, type(None)):
+        if kind is str:
+            try:
+                value.encode("utf-8")
+            except UnicodeError as exc:
+                raise ValueError("payload strings must be valid Unicode") from exc
+            return
+        if kind in (int, bool, type(None)):
             return
         if kind is float:
             if not math.isfinite(value):
@@ -56,6 +62,7 @@ def _payload_json(payload):
                 for key, item in value.items():
                     if type(key) is not str:
                         raise ValueError("payload object keys must be strings")
+                    validate(key)
                     validate(item)
             else:
                 for item in value:
