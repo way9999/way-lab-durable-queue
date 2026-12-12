@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 
+from unittest.mock import patch
 from project import MAX_LEASE_SECONDS, Queue
 
 
@@ -50,6 +51,16 @@ def expect_value_error(call):
 
 def child(args):
     mode, db, marker = args[:3]
+    if mode == "--lock-worker":
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            Path(marker).write_text("locked", encoding="utf-8")
+            wait_for([Path(args[3])])
+            time.sleep(0.12)
+            before_unlock = time.time_ns() // 1_000
+            conn.execute("ROLLBACK")
+            Path(marker + ".released").write_text(str(before_unlock), encoding="utf-8")
+        return 0
     with Queue(db) as queue:
         if mode == "--crash-worker":
             claim = queue.claim("doomed", 0.20)
@@ -236,6 +247,116 @@ def concurrency(folder):
             "distinct_concurrent_claims": 24, "concurrent_enqueue_ids": len(set(duplicates))}
 
 
+def lock_contention(folder):
+    db = folder / "locked.db"
+    measurements = {}
+    with Queue(db) as queue:
+        task = queue.enqueue({"locked": True}, "locked")
+        for scenario in ("wait", "timeout"):
+            marker = folder / f"{scenario}-locked"
+            gate = folder / f"{scenario}-release"
+            released = Path(str(marker) + ".released")
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "selfcheck.py"), "--lock-worker",
+                 str(db), str(marker), str(gate)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                wait_for([marker], [proc])
+                if scenario == "wait":
+                    # Release only after this connection actually attempts BEGIN.
+                    def attempted(sql):
+                        if sql == "BEGIN IMMEDIATE":
+                            gate.write_text("attempted", encoding="utf-8")
+                    queue._db.set_trace_callback(attempted)
+                    start = time.perf_counter()
+                    claim = queue.claim("waiter", 10)
+                    elapsed = time.perf_counter() - start
+                    queue._db.set_trace_callback(None)
+                    wait_for([released])
+                    lower_bound = int(released.read_text(encoding="utf-8"))
+                    require(claim["task_id"] == task and claim["token"] == 1,
+                            "waiting claim lost task or changed token twice")
+                    require(claim["lease_until_us"] >= lower_bound + 10_000_000,
+                            "write-lock wait consumed the lease")
+                    require(elapsed >= 0.10, "claim did not wait for the real writer")
+                    require(queue.nack(task, claim["token"]), "waiting owner cannot nack")
+                    measurements["claim_wait_seconds"] = round(elapsed, 6)
+                else:
+                    # Shorten only the test connection's timeout, not the public default.
+                    queue._db.execute("PRAGMA busy_timeout=30")
+                    start = time.perf_counter()
+                    try:
+                        queue.claim("blocked", 10)
+                    except sqlite3.OperationalError as exc:
+                        require(exc.sqlite_errorcode == sqlite3.SQLITE_BUSY, "unexpected lock failure")
+                    else:
+                        raise AssertionError("claim ignored a held write lock")
+                    measurements["busy_timeout_seconds"] = round(time.perf_counter() - start, 6)
+                    require(not queue._db.in_transaction, "timeout left an open transaction")
+                    gate.write_text("release", encoding="utf-8")
+                    wait_for([released])
+                    queue._db.execute("PRAGMA busy_timeout=5000")
+                    claim = queue.claim("after-timeout", 10)
+                    require(claim["task_id"] == task and claim["token"] == 2,
+                            "failed claim mutated ownership or poisoned the connection")
+                    require(queue.ack(task, claim["token"]), "post-timeout ack rejected")
+                stdout, stderr = proc.communicate(timeout=5)
+                require(proc.returncode == 0, f"lock holder failed: {stdout} {stderr}")
+            finally:
+                queue._db.set_trace_callback(None)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate(timeout=5)
+        require(queue.claim("empty", 1) is None, "lock recovery duplicated task")
+    return {**measurements, "lease_sampled_after_lock": True, "connection_recovered": True}
+
+
+def clock_jumps(folder):
+    base = 1_700_000_000_000_000
+    day = 86_400_000_000
+    now = base
+    # Inject only the queue clock, not system time or monotonic test deadlines.
+    with patch("project._now_us", side_effect=lambda: now):
+        with Queue(folder / "clock-forward.db") as queue:
+            task = queue.enqueue("forward", "forward")
+            old = queue.claim("old", 10)
+            require(old["lease_until_us"] == base + 10_000_000, "injected UTC deadline")
+            now = base + day
+            require(not queue.ack(task, old["token"]) and not queue.nack(task, old["token"]),
+                    "forward jump did not expire ownership")
+            require(queue.reclaim_expired() == 1, "forward jump did not reclaim")
+            now = base - day
+            require(not queue.ack(task, old["token"]) and not queue.nack(task, old["token"]),
+                    "rollback revived an explicitly reclaimed lease")
+            current = queue.claim("new", 10)
+            require(current["token"] == old["token"] + 1, "clock jump reset fencing")
+            require(not queue.ack(task, old["token"]), "rollback bypassed new owner fencing")
+            require(queue.ack(task, current["token"]), "new owner ack after rollback")
+        now = base
+        db = folder / "clock-backward.db"
+        with Queue(db) as queue:
+            task = queue.enqueue("backward", "backward")
+            old = queue.claim("owner", 10)
+        now = base - day
+        with Queue(db) as queue:
+            require(queue.reclaim_expired() == 0 and queue.claim("other", 10) is None,
+                    "backward jump must delay reclamation even after restart")
+            now = old["lease_until_us"] - 1
+            require(queue.reclaim_expired() == 0, "deadline minus one microsecond reclaimed")
+            now += 1
+            require(not queue.ack(task, old["token"]) and not queue.nack(task, old["token"]),
+                    "ownership must be rejected at the exact deadline")
+            # Rejection does not revoke state; record rollback revival as a limitation.
+            now -= 1
+            accepted_after_rollback = queue.ack(task, old["token"])
+            require(accepted_after_rollback, "current-wall-clock contract changed")
+    return {"forward_jump_us": day, "backward_jump_us": -day,
+            "exact_deadline_rejected": True, "restart_preserves_deadline": True,
+            "unreclaimed_ack_after_clock_rollback": accepted_after_rollback,
+            "reclaimed_and_replaced_tokens_remain_fenced": True}
+
+
 def malformed(folder):
     db = folder / "invalid.db"
     cyclic = []
@@ -329,7 +450,8 @@ def main():
     results = {"input_hashes": input_hashes(), "checks": []}
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
-        for check in (basic, expiration, crash_restart, concurrency, malformed, cli):
+        for check in (basic, expiration, crash_restart, concurrency, lock_contention,
+                      clock_jumps, malformed, cli):
             start = time.perf_counter()
             detail = check(folder)
             results["checks"].append({"name": check.__name__, "status": "passed",
@@ -342,6 +464,6 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker"):
         sys.exit(child(sys.argv[1:]))
     sys.exit(main())
