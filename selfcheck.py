@@ -1603,9 +1603,6 @@ def commit_contention(folder):
                         "restart lost retried enqueue key")
             require(restarted.claim("restart-empty", 10) is None, "restart resurrected completed task")
     return {"operations": results, "shared_reader_processes": len(results),
-            "deadline_retries": commit_retry_deadlines(folder),
-            "mixed_process_retries": commit_retry_history(folder),
-            "cancellation": cancellation(folder),
             "scope": "30ms test timeout; persisted rows and sequence, API retry and restart"}
 
 
@@ -2707,23 +2704,39 @@ def concurrent_history(folder):
 
 def main():
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
     import tempfile
 
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
+    progress_lock = Lock()
+
+    def progress(check, status, start):
+        event = {"check": check.__name__, "status": status}
+        if status != "started":
+            event["seconds"] = round(time.perf_counter() - start, 6)
+        with progress_lock:
+            print(json.dumps(event), file=sys.stderr, flush=True)
+
     def measured(check, folder, isolated=False):
         start = time.perf_counter()
-        if isolated:
-            folder.mkdir()
-            proc = subprocess.run(
-                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
-                 "--check-worker", check.__name__, str(folder)],
-                capture_output=True, text=True, timeout=35)
-            require(proc.returncode == 0 and not proc.stderr,
-                    f"isolated {check.__name__} failed: {proc.stdout}\n{proc.stderr}")
-            detail = json.loads(proc.stdout)
-        else:
-            detail = check(folder)
+        progress(check, "started", start)
+        try:
+            if isolated:
+                folder.mkdir()
+                proc = subprocess.run(
+                    [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+                     "--check-worker", check.__name__, str(folder)],
+                    capture_output=True, text=True, timeout=35)
+                require(proc.returncode == 0 and not proc.stderr,
+                        f"isolated {check.__name__} failed: {proc.stdout}\n{proc.stderr}")
+                detail = json.loads(proc.stdout)
+            else:
+                detail = check(folder)
+        except BaseException:
+            progress(check, "failed", start)
+            raise
+        progress(check, "passed", start)
         return {"name": check.__name__, "status": "passed",
                 "seconds": round(time.perf_counter() - start, 6), "measurements": detail}
 
@@ -2731,22 +2744,35 @@ def main():
         folder = Path(temp)
         # Clock-controlled lanes run in separate interpreters and directories.
         with ThreadPoolExecutor(max_workers=3) as executor:
-            cli_result = executor.submit(measured, cli, folder)
-            crash_result = executor.submit(measured, transaction_crash,
-                                           folder / "transaction-crash", True)
+            # Split the longest serial group across the same three slots. Each
+            # component has its own database directory and process-local UTC.
+            commit_start = time.perf_counter()
             commit_result = executor.submit(measured, commit_contention,
                                             folder / "commit-contention", True)
+            crash_result = executor.submit(measured, transaction_crash,
+                                           folder / "transaction-crash", True)
+            cli_result = executor.submit(measured, cli, folder)
+            commit_parts = {name: executor.submit(measured, check, folder / name, True)
+                            for name, check in (("mixed_process_retries", commit_retry_history),
+                                                ("cancellation", cancellation),
+                                                ("deadline_retries", commit_retry_deadlines))}
             state_result = executor.submit(measured, state_machine,
                                            folder / "state-machine", True)
             history_result = executor.submit(measured, concurrent_history,
                                              folder / "concurrent-history", True)
-            pending = {transaction_crash: crash_result, commit_contention: commit_result,
+            pending = {transaction_crash: crash_result,
                        state_machine: state_result, concurrent_history: history_result}
             for check in (basic, expiration, crash_restart, concurrency, lock_contention,
                           commit_contention, transaction_crash, lost_response, resource_fencing,
                           clock_jumps, state_machine, concurrent_history, malformed):
-                results["checks"].append(pending[check].result() if check in pending
-                                         else measured(check, folder))
+                if check is commit_contention:
+                    result = commit_result.result()
+                    for name, future in commit_parts.items():
+                        result["measurements"][name] = future.result()["measurements"]
+                    result["seconds"] = round(time.perf_counter() - commit_start, 6)
+                else:
+                    result = pending[check].result() if check in pending else measured(check, folder)
+                results["checks"].append(result)
             results["checks"].append(cli_result.result())
     results["status"] = "passed"
     results["seconds"] = round(time.perf_counter() - total, 6)
@@ -2757,7 +2783,8 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--check-worker":
         checks = {check.__name__: check for check in
-                  (transaction_crash, commit_contention, state_machine, concurrent_history)}
+                  (transaction_crash, commit_contention, state_machine, concurrent_history,
+                   commit_retry_history, cancellation, commit_retry_deadlines)}
         require(sys.argv[2] in checks, "unsupported isolated check")
         print(json.dumps(checks[sys.argv[2]](Path(sys.argv[3])), ensure_ascii=True))
         sys.exit(0)
