@@ -257,7 +257,92 @@ def basic(folder):
     boundaries = numeric_boundaries(folder)
     return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries,
             "page_capacity": page_capacity(folder), "length_limits": length_limits(folder),
-            "read_length_limit": read_length_limit(folder)}
+            "read_length_limit": read_length_limit(folder), "query_only": query_only(folder)}
+
+
+def query_only(folder):
+    """Real read-only connection errors; preserve state, then retry against the model."""
+    cases = []
+    for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired", "duplicate_enqueue"):
+        db = folder / f"query-only-{operation}.db"
+        now = [1_700_000_000_000_000]
+        model = QueueOracle()
+
+        def call(queue, op, args):
+            expected = model.apply(op, args, now[0])
+            actual = getattr(queue, op)(*args)
+            require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                    f"query_only {operation}: model mismatch in {op}")
+            return actual
+
+        def snapshot():
+            with closing(sqlite3.connect(db)) as observer:
+                require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        f"query_only {operation}: database integrity")
+                return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                        observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+        payloads = [{"job": index} for index in range(3)]
+        keys = [f"seed-{index}" for index in range(3)]
+        with queue_clock(lambda: now[0]), Queue(db) as queue:
+            ids = [call(queue, "enqueue", [payload, key]) for payload, key in zip(payloads, keys)]
+            live = call(queue, "claim", ["live", 10])
+            expired = call(queue, "claim", ["expired", 1])
+            now[0] = expired["lease_until_us"]
+            before = snapshot()
+            require([row[3] for row in before[0]] == ["leased", "leased", "pending"],
+                    "query_only fixture lost mixed ownership")
+            op = "enqueue" if operation == "duplicate_enqueue" else operation
+            args = {"enqueue": [{"job": "new"}, "new"], "claim": ["retry", 1],
+                    "ack": [ids[0], live["token"]], "nack": [ids[0], live["token"]],
+                    "reclaim_expired": [], "duplicate_enqueue": [payloads[0], keys[0]]}[operation]
+            statements = []
+            queue._db.execute("PRAGMA query_only=ON")
+            queue._db.set_trace_callback(statements.append)
+            try:
+                try:
+                    getattr(queue, op)(*args)
+                except sqlite3.OperationalError as exc:
+                    require(type(exc) is sqlite3.OperationalError
+                            and exc.sqlite_errorcode == sqlite3.SQLITE_READONLY,
+                            f"query_only {operation}: wrong error/outcome classification")
+                    error = exc.sqlite_errorname
+                else:
+                    raise AssertionError(f"query_only {operation}: read-only operation falsely succeeded")
+                require(not queue._db.in_transaction and snapshot() == before,
+                        f"query_only {operation}: read-only failure changed rows or sequence")
+                require(any(sql.strip().upper() == "BEGIN IMMEDIATE" for sql in statements),
+                        f"query_only {operation}: did not attempt write transaction")
+            finally:
+                queue._db.set_trace_callback(None)
+                queue._db.execute("PRAGMA query_only=OFF")
+            result = call(queue, op, args)
+            if operation == "enqueue":
+                payloads.append(args[0])
+                keys.append(args[1])
+            for finish in ("ack", "nack"):
+                require(call(queue, finish, [ids[1], expired["token"]]) is False,
+                        "query_only retry revived expired ownership")
+            call(queue, "ack", [ids[0], live["token"]])
+            call(queue, "reclaim_expired", [])
+            while (owner := call(queue, "claim", ["drain", 1])) is not None:
+                require(call(queue, "ack", [owner["task_id"], owner["token"]]),
+                        "query_only retry could not complete task")
+            snapshot()
+        with queue_clock(lambda: now[0]), Queue(db) as restarted:
+            for payload, key in zip(payloads, keys):
+                call(restarted, "enqueue", [payload, key])
+                expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+            require(call(restarted, "claim", ["restart", 1]) is None,
+                    "query_only restart redelivered completed task")
+            require(snapshot()[1] == [("tasks", len(payloads))],
+                    "query_only failure or duplicate consumed task ID")
+        cases.append({"operation": operation, "error": error,
+                      "snapshot_unchanged": True, "same_connection_retry": True,
+                      "retry_result": result, "completed_tasks": len(payloads),
+                      "restart_idempotency": True})
+    return {"cases": cases,
+            "scope": "connection-local query_only; BEGIN IMMEDIATE rejects even duplicate enqueue; not filesystem permissions or I/O"}
 
 
 def read_length_limit(folder):
@@ -2536,16 +2621,18 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
-        # Only separate interpreters may overlap clock-controlled checks.
-        # The crash lane has its own directory, connections and UTC override.
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        # Clock-controlled lanes run in separate interpreters and directories.
+        with ThreadPoolExecutor(max_workers=3) as executor:
             cli_result = executor.submit(measured, cli, folder)
             crash_result = executor.submit(measured, transaction_crash,
                                            folder / "transaction-crash", True)
+            commit_result = executor.submit(measured, commit_contention,
+                                            folder / "commit-contention", True)
+            pending = {transaction_crash: crash_result, commit_contention: commit_result}
             for check in (basic, expiration, crash_restart, concurrency, lock_contention,
                           commit_contention, transaction_crash, lost_response, resource_fencing,
                           clock_jumps, state_machine, concurrent_history, malformed):
-                results["checks"].append(crash_result.result() if check is transaction_crash
+                results["checks"].append(pending[check].result() if check in pending
                                          else measured(check, folder))
             results["checks"].append(cli_result.result())
     results["status"] = "passed"
@@ -2556,8 +2643,9 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--check-worker":
-        require(sys.argv[2] == "transaction_crash", "unsupported isolated check")
-        print(json.dumps(transaction_crash(Path(sys.argv[3])), ensure_ascii=True))
+        checks = {"transaction_crash": transaction_crash, "commit_contention": commit_contention}
+        require(sys.argv[2] in checks, "unsupported isolated check")
+        print(json.dumps(checks[sys.argv[2]](Path(sys.argv[3])), ensure_ascii=True))
         sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker",
                                            "--transaction-worker", "--response-worker", "--history-worker",
