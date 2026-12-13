@@ -257,7 +257,115 @@ def basic(folder):
     boundaries = numeric_boundaries(folder)
     return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries,
             "page_capacity": page_capacity(folder), "length_limits": length_limits(folder),
-            "read_length_limit": read_length_limit(folder), "query_only": query_only(folder)}
+            "read_length_limit": read_length_limit(folder), "query_only": query_only(folder),
+            "authorization": authorization(folder)}
+
+
+def authorization(folder):
+    """Deny real SQLite writes; later claim denial must roll back earlier reclaim."""
+    cases = []
+    for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
+        db = folder / f"authorization-{operation}.db"
+        now = [1_700_000_000_000_000]
+        model = QueueOracle()
+
+        def call(queue, op, args):
+            expected = model.apply(op, args, now[0])
+            actual = getattr(queue, op)(*args)
+            require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                    f"authorization {operation}: model mismatch in {op}")
+            return actual
+
+        def snapshot():
+            with closing(sqlite3.connect(db)) as observer:
+                require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        f"authorization {operation}: database integrity")
+                return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                        observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+        payloads = [{"job": index} for index in range(4)]
+        keys = [f"seed-{index}" for index in range(4)]
+        with queue_clock(lambda: now[0]), Queue(db) as queue:
+            ids = [call(queue, "enqueue", [payload, key]) for payload, key in zip(payloads, keys)]
+            live = call(queue, "claim", ["live", 10])
+            expired = [call(queue, "claim", ["expired", 1]) for _ in range(2)]
+            now[0] = expired[0]["lease_until_us"]
+            before = snapshot()
+            require([row[3] for row in before[0]] == ["leased", "leased", "leased", "pending"],
+                    "authorization fixture lost mixed ownership")
+            args = {"enqueue": [{"job": "new"}, "new"], "claim": ["denied", 1],
+                    "ack": [ids[0], live["token"]], "nack": [ids[0], live["token"]],
+                    "reclaim_expired": []}[operation]
+            action = sqlite3.SQLITE_INSERT if operation == "enqueue" else sqlite3.SQLITE_UPDATE
+            column = "token" if operation == "claim" else "state"
+            denied = []
+            statements = []
+
+            def authorize(code, table, field, database, source):
+                if code == action and table == "tasks" and (operation == "enqueue" or field == column):
+                    denied.append((code, table, field))
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            queue._db.set_authorizer(authorize)
+            queue._db.set_trace_callback(statements.append)
+            try:
+                try:
+                    getattr(queue, operation)(*args)
+                except sqlite3.DatabaseError as exc:
+                    require(type(exc) is sqlite3.DatabaseError and exc.sqlite_errorcode == sqlite3.SQLITE_AUTH,
+                            f"authorization {operation}: wrong error/outcome classification")
+                    error = exc.sqlite_errorname
+                else:
+                    raise AssertionError(f"authorization {operation}: authorization operation falsely succeeded")
+            finally:
+                queue._db.set_trace_callback(None)
+                queue._db.set_authorizer(None)
+            require(denied and not queue._db.in_transaction and snapshot() == before,
+                    f"authorization {operation}: denial changed rows or sequence")
+            require(any(sql.strip().upper() == "ROLLBACK" for sql in statements)
+                    and not any(sql.strip().upper() == "COMMIT" for sql in statements),
+                    f"authorization {operation}: denial did not roll back")
+            if operation == "claim":
+                reclaim_index = next((i for i, sql in enumerate(statements)
+                                      if "WHERE state = 'leased' AND lease_until_us <=" in sql), -1)
+                read_index = next((i for i, sql in enumerate(statements)
+                                   if "SELECT task_id, payload_json, token" in sql), -1)
+                require(0 <= reclaim_index < read_index,
+                        "authorization claim: denial happened before automatic reclaim/read")
+            result = call(queue, operation, args)
+            if operation == "enqueue":
+                payloads.append(args[0])
+                keys.append(args[1])
+            for owner in expired:
+                for finish in ("ack", "nack"):
+                    require(call(queue, finish, [owner["task_id"], owner["token"]]) is False,
+                            "authorization retry revived expired ownership")
+            call(queue, "ack", [ids[0], live["token"]])
+            call(queue, "reclaim_expired", [])
+            # A successful claim retry remains leased; release it before FIFO drain.
+            if operation == "claim":
+                require(call(queue, "nack", [result["task_id"], result["token"]]),
+                        "authorization claim retry lost ownership")
+            while (owner := call(queue, "claim", ["drain", 1])) is not None:
+                require(call(queue, "ack", [owner["task_id"], owner["token"]]),
+                        "authorization retry could not complete task")
+            snapshot()
+        with queue_clock(lambda: now[0]), Queue(db) as restarted:
+            for payload, key in zip(payloads, keys):
+                call(restarted, "enqueue", [payload, key])
+                expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+            require(call(restarted, "claim", ["restart", 1]) is None,
+                    "authorization restart redelivered completed task")
+            require(snapshot()[1] == [("tasks", len(payloads))],
+                    "authorization failure consumed task ID")
+        cases.append({"operation": operation, "error": error, "denied": denied,
+                      "snapshot_unchanged": True, "same_connection_retry": True,
+                      "preceding_reclaim_rolled_back": 2 if operation == "claim" else 0,
+                      "retry_result": result, "completed_tasks": len(payloads),
+                      "restart_idempotency": True})
+    return {"cases": cases,
+            "scope": "connection-local authorizer denies statement preparation; claim denial follows executed reclaim; not VM-midstatement or filesystem I/O"}
 
 
 def query_only(folder):
