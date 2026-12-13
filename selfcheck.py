@@ -1346,17 +1346,22 @@ def hot_recovery_history(folder, operation, before, now):
                 f"hot recovery consumer mismatch: {op}")
         return actual
 
-    def batch(calls, times):
+    def batch(calls, times, busy=False):
         nonlocal model
         for proc, (op, args), utc in zip(workers, calls, times):
-            proc.stdin.write(json.dumps({"op": op, "args": args, "now": utc}) + "\n")
+            proc.stdin.write(json.dumps({"op": op, "args": args, "now": utc,
+                                         "commit_busy": busy}) + "\n")
             proc.stdin.flush()
         for proc in workers:
             require(proc.stdout.readline().strip() == "armed", "recovery worker did not arm")
+        history = []
         for proc in workers:
             proc.stdin.write("go\n")
             proc.stdin.flush()
-        history = [json.loads(proc.stdout.readline()) for proc in workers]
+            if busy:
+                history.append(json.loads(proc.stdout.readline()))
+        if not busy:
+            history = [json.loads(proc.stdout.readline()) for proc in workers]
         with closing(sqlite3.connect(db)) as conn:
             snapshot = [[task, json.loads(value), state, token, deadline]
                         for task, value, state, token, deadline in conn.execute(
@@ -1389,6 +1394,32 @@ def hot_recovery_history(folder, operation, before, now):
             restored = [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
                         conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
         require(json.loads(json.dumps(restored)) == before, "concurrent recovery changed committed rows")
+        # Recovery has completed on these same connections. A real shared reader
+        # now blocks COMMIT, not BEGIN/UPDATE; each failed write must be atomic.
+        args = ({"enqueue": [{"recovery": 1}, "recovery-key"],
+                 "claim": ["recovered-0", 1], "ack": [1, 1],
+                 "nack": [1, 1], "reclaim_expired": []})[operation]
+        failed_times = ([owner["lease_until_us"] - offset for offset in (3, 2, 1)]
+                        if operation in ("ack", "nack") else [now, now + 1, now + 2])
+        with closing(sqlite3.connect(db, isolation_level=None)) as reader:
+            # The parent is a separate process from all three writers; reuse it
+            # for the shared lock instead of starting five more interpreters.
+            reader.execute("BEGIN")
+            locked = [reader.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                      reader.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+            require(json.loads(json.dumps(locked)) == before,
+                    "post-recovery reader saw altered committed state")
+            failed = batch([(operation, args)] * 3, failed_times, busy=True)
+            require(all(h.get("error") == "SQLITE_BUSY" for h in failed),
+                    "post-recovery writes did not all roll back at COMMIT")
+            with closing(sqlite3.connect(db)) as conn:
+                unchanged = [conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                             conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]
+                require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        "post-recovery COMMIT rollback damaged integrity")
+            require(json.loads(json.dumps(unchanged)) == before,
+                    "post-recovery COMMIT rollback consumed rows, IDs, tokens or ownership")
+            reader.execute("ROLLBACK")
         if owner is None:
             batch([("claim", [f"recovered-{i}", 1]) for i in range(3)], [now - 1, now, now + 1])
         else:
@@ -1421,7 +1452,8 @@ def hot_recovery_history(folder, operation, before, now):
                     "post-recovery restart resurrected work")
         return {"processes": 3, "batches": len(histories), "operations": sum(map(len, histories)),
                 "restored_snapshots": 3, "histories": histories,
-                "scope": "copied dirty database and hot journal; concurrent fresh openers; bounded UTC schedules"}
+                "shared_reader_transactions": 1, "commit_busy_rollbacks": len(failed),
+                "scope": "copied hot journal; fresh openers; COMMIT rollback and same-connection retries; bounded UTC"}
     finally:
         for proc in workers:
             if proc.poll() is None:
