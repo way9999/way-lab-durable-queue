@@ -1375,6 +1375,110 @@ def recovery_cancellation(folder, operation, before, now):
 
 
 
+def first_open_cancellation(folder, operation, before, now):
+    """Interrupt constructor VM statements on hot copies, not recovery I/O itself."""
+    import shutil
+
+    source = folder / f"recovery-{operation}.db"
+    cases = []
+    for phase in ("pragma", "begin"):
+        db = folder / f"cancel-open-{operation}-{phase}.db"
+        shutil.copyfile(source, db)
+        shutil.copyfile(str(source) + "-journal", str(db) + "-journal")
+        original_connect = sqlite3.connect
+        connections = []
+        statements = []
+        fired = False
+
+        class OpeningConnection(sqlite3.Connection):
+            closed = False
+
+            def close(self):
+                super().close()
+                self.closed = True
+
+        def trace(statement):
+            statements.append(statement.strip())
+
+        def cancel():
+            nonlocal fired
+            target = ("PRAGMA synchronous=FULL" if phase == "pragma" else "BEGIN IMMEDIATE")
+            if not fired and statements and statements[-1] == target:
+                fired = True
+                return 1
+            return 0
+
+        def connect(*args, **kwargs):
+            conn = original_connect(*args, **kwargs, factory=OpeningConnection)
+            connections.append(conn)
+            conn.set_trace_callback(trace)
+            conn.set_progress_handler(cancel, 1)
+            return conn
+
+        error = None
+        sqlite3.connect = connect
+        try:
+            queue = Queue(db)
+            queue.close()
+        except sqlite3.OperationalError as exc:
+            error = exc
+        finally:
+            sqlite3.connect = original_connect
+            # Capture cleanup before emergency cleanup; never hide an open connection.
+            closed = len(connections) == 1 and connections[0].closed
+            for conn in connections:
+                if not conn.closed:
+                    conn.close()
+        require(fired and error is not None and error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT,
+                f"constructor cancellation not reached: {operation}/{phase}")
+        require(closed, f"failed constructor leaked connection: {operation}/{phase}")
+        try:
+            connections[0].execute("SELECT 1")
+        except sqlite3.ProgrammingError:
+            pass
+        else:
+            raise AssertionError("failed constructor connection remains usable")
+
+        journal = Path(str(db) + "-journal")
+        hot_after_error = journal.exists() and journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
+        model = QueueOracle()
+        model.apply("enqueue", [{"original": "x" * 65536}, "original"], 1_700_000_000_000_000)
+        if operation != "enqueue":
+            model.apply("claim", ["original", 10], 1_700_000_000_000_000)
+        args = {"enqueue": [{"retry": True}, "open-retry"], "claim": ["retry", 1],
+                "ack": [1, 1], "nack": [1, 1], "reclaim_expired": []}[operation]
+
+        def call(queue, op, values):
+            expected = model.apply(op, values, utc[0])
+            actual = getattr(queue, op)(*values)
+            require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                    f"first-open retry mismatch: {operation}/{phase}/{op}")
+            return actual
+
+        utc = [now]
+        with queue_clock(lambda: utc[0]), Queue(db) as queue:
+            with closing(original_connect(db)) as observer:
+                restored = json.loads(json.dumps([
+                    observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]))
+                require(restored == before and observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        "failed first open lost committed rows, sequence or integrity")
+            call(queue, operation, args)
+            utc[0] += 20_000_000
+            while (delivery := call(queue, "claim", ["drain", 1])) is not None:
+                call(queue, "ack", [delivery["task_id"], delivery["token"]])
+        with queue_clock(lambda: utc[0]), Queue(db) as restarted:
+            for key, task in model.keys.items():
+                call(restarted, "enqueue", [task["payload"], key])
+                expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+            require(call(restarted, "claim", ["empty", 1]) is None,
+                    "first-open restart duplicated work")
+        cases.append({"operation": operation, "phase": phase, "error": type(error).__name__,
+                      "connection_closed": closed, "hot_journal_after_error": hot_after_error,
+                      "exact_recovery": True, "retry_and_restart": True, "statements": statements})
+    return {"cases": cases, "scope": "constructor VM cancellation on hot copies; not interruption inside recovery I/O"}
+
+
 def transaction_crash(folder):
     """Kill writers after dirty pages spill, before COMMIT; recover hot journals."""
     results = {}
@@ -1421,6 +1525,7 @@ def transaction_crash(folder):
             shutil.copyfile(db, recovery_copy)
             shutil.copyfile(str(db) + "-journal", str(recovery_copy) + "-journal")
             cancelled = recovery_cancellation(folder, operation, before, now)
+            opening = first_open_cancellation(folder, operation, before, now)
             require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
             # Preserve an unrecovered copy for mixed-consumer recovery, while
             # retaining every original single-connection rollback/retry assertion.
@@ -1460,7 +1565,7 @@ def transaction_crash(folder):
             results[operation] = {"worker_exit_code": proc.returncode, "hot_journal": True,
                                   "dirty_database_pages": True, "snapshot_restored": True,
                                   "retry_and_restart": True, "mixed_recovery": mixed,
-                                  "recovery_cancellation": cancelled}
+                                  "recovery_cancellation": cancelled, "first_open_cancellation": opening}
         finally:
             if proc.poll() is None:
                 proc.kill()
