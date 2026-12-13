@@ -256,7 +256,95 @@ def basic(folder):
         require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity")
     boundaries = numeric_boundaries(folder)
     return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries,
-            "page_capacity": page_capacity(folder)}
+            "page_capacity": page_capacity(folder), "length_limits": length_limits(folder)}
+
+
+def length_limits(folder):
+    """Real SQLITE_TOOBIG at binding and row encoding; no host resource exhaustion."""
+    base = 1_700_000_000_000_000
+    results = []
+    for case in ("enqueue_payload", "enqueue_key", "claim_worker", "claim_row"):
+        db = folder / f"length-limit-{case}.db"
+        now = [base]
+        payloads = [{"first": "x" * 3_000 if case == "claim_row" else case},
+                    {"second": case}]
+        payload = {"length": "x" * 8_192}
+        key = "k" * 8_192 if case == "enqueue_key" else "new"
+        worker = "w" * (3_000 if case == "claim_row" else 8_192)
+        enqueue = case.startswith("enqueue")
+        if case == "enqueue_key":
+            payload = {"length": case}
+        with queue_clock(lambda: now[0]), Queue(db) as queue:
+            ids = [queue.enqueue(value, key) for value, key in zip(payloads, ("first", "second"))]
+            owners = [queue.claim("original", 1), queue.claim("original", 1)]
+            now[0] = owners[0]["lease_until_us"]
+
+            def snapshot():
+                with closing(sqlite3.connect(db)) as observer:
+                    require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                            "length failure damaged database")
+                    return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                            observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+            def attempt():
+                return queue.enqueue(payload, key) if enqueue else queue.claim(worker, 1)
+
+            before = snapshot()
+            previous = queue._db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4_096)
+            try:
+                try:
+                    attempt()
+                except sqlite3.DataError as exc:
+                    require(type(exc) is sqlite3.DataError
+                            and exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG,
+                            "length ceiling returned wrong error/outcome classification")
+                    error = exc.sqlite_errorname
+                else:
+                    raise AssertionError("length ceiling unexpectedly accepted oversized write")
+                require(not queue._db.in_transaction and snapshot() == before,
+                        "SQLITE_TOOBIG consumed ID/token or persisted partial automatic reclaim")
+                for owner in owners:
+                    require(not queue.ack(owner["task_id"], owner["token"])
+                            and not queue.nack(owner["task_id"], owner["token"]),
+                            "expired ownership accepted after length failure")
+            finally:
+                queue._db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous)
+            retried = attempt()
+            if enqueue:
+                require(type(retried) is int and retried == ids[-1] + 1,
+                        "failed length enqueue consumed an ID")
+                require(queue.enqueue(payload, key) == retried, "length retry duplicated key")
+                expect_value_error(lambda: queue.enqueue({"different": True}, key))
+                expected = [*zip(ids, payloads), (retried, payload)]
+                owner = queue.claim("drain", 1)
+            else:
+                expected = list(zip(ids, payloads))
+                owner = retried
+            for index, (task, value) in enumerate(expected):
+                if index:
+                    owner = queue.claim("drain", 1)
+                token = 2 if task in ids else 1
+                require(owner == {"task_id": task, "payload": value, "token": token,
+                                  "lease_until_us": now[0] + 1_000_000},
+                        "length recovery changed FIFO, payload, token or deadline")
+                require(queue.ack(task, token), "length recovery owner could not ack")
+            require(queue.claim("empty", 1) is None and queue.reclaim_expired() == 0,
+                    "length failure/retry duplicated delivery")
+            snapshot()
+        with Queue(db) as restarted:
+            for task, value, retained_key in zip(ids, payloads, ("first", "second")):
+                require(restarted.enqueue(value, retained_key) == task,
+                        "length recovery lost retained key on restart")
+            if enqueue:
+                require(restarted.enqueue(payload, key) == retried,
+                        "length retry key lost on restart")
+            require(restarted.claim("restart-empty", 1) is None,
+                    "length restart resurrected completed work")
+        results.append({"case": case, "error": error, "length_limit": 4_096,
+                        "snapshot_unchanged": True, "same_connection_retry": True,
+                        "restart_idempotency": True, "completed_tasks": len(expected)})
+    return {"cases": results,
+            "scope": "connection-local SQLITE_LIMIT_LENGTH; binding and encoded row, not disk I/O"}
 
 
 def page_capacity(folder):
