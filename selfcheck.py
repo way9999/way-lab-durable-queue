@@ -254,7 +254,115 @@ def basic(folder):
         require(queue.reclaim_expired() == 0, "unexpired/done tasks reclaimed")
     with closing(sqlite3.connect(db)) as conn:
         require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity")
-    return {"completed_tasks": 2, "integrity_check": "ok"}
+    boundaries = numeric_boundaries(folder)
+    return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries}
+
+
+def numeric_boundaries(folder):
+    """Synthetic near-limit DB fixtures; never mutate a consumer database."""
+    from contextlib import ExitStack
+    base, maximum = 1_700_000_000_000_000, 2**63 - 1
+    now = [base]
+    lease_cases = ((5e-324, 1), (0.000001, 1),
+                   (1.0000000000000002e-6, 2), (MAX_LEASE_SECONDS, 31_536_000_000_000))
+    with queue_clock(lambda: now[0]), Queue(folder / "lease-limits.db") as queue:
+        for index, (seconds, micros) in enumerate(lease_cases):
+            task = queue.enqueue({"lease_case": index}, str(index))
+            owner = queue.claim("boundary", seconds)
+            require(owner == {"task_id": task, "payload": {"lease_case": index},
+                              "token": 1, "lease_until_us": base + micros},
+                    "lease rounding/max duration mismatch")
+            require(queue.ack(task, 1), "valid rounded lease could not complete")
+
+    def snapshot(queue):
+        return (queue._db.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                queue._db.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+    exhausted = []
+    for finish in ("ack", "nack", "expire"):
+        db = folder / f"token-limit-{finish}.db"
+        now[0] = base
+        with queue_clock(lambda: now[0]), ExitStack() as stack:
+            queue = stack.enter_context(Queue(db))
+            first = queue.enqueue({"first": finish}, "first")
+            # Reach the finite boundary without 2**63 deliveries; fixture only.
+            queue._db.execute("UPDATE tasks SET token=? WHERE task_id=?", (maximum - 1, first))
+            owner = queue.claim("last-generation", 1)
+            require(type(owner["token"]) is int and owner["token"] == maximum,
+                    "last representable token was not issued exactly")
+            require(not queue.ack(first, maximum - 1) and not queue.nack(first, maximum - 1),
+                    "previous boundary generation accepted")
+            second = queue.enqueue({"second": finish}, "second")
+            follower = queue.claim("follower", 1)
+            require(follower["task_id"] == second and follower["token"] == 1,
+                    "boundary token leaked across tasks")
+            if finish != "expire":
+                require(getattr(queue, finish)(first, maximum), "final generation finish failed")
+            now[0] = follower["lease_until_us"]
+            if finish == "ack":
+                recovered = queue.claim("follower-restart", 1)
+                require(recovered["task_id"] == second and recovered["token"] == 2,
+                        "completed max-token task blocked FIFO")
+                require(queue.ack(second, 2), "follower completion failed")
+            else:
+                before = snapshot(queue)
+                for attempt in range(2):
+                    if attempt:
+                        queue.close()
+                        queue = stack.enter_context(Queue(db))
+                    try:
+                        queue.claim("must-not-wrap", 1)
+                    except OverflowError:
+                        pass
+                    else:
+                        raise AssertionError("exhausted token wrapped or skipped FIFO head")
+                    require(not queue._db.in_transaction and snapshot(queue) == before,
+                            "exhaustion persisted automatic reclaim or poisoned transaction")
+                require(queue.reclaim_expired() == (2 if finish == "expire" else 1),
+                        "failed claim partially reclaimed leases")
+                require(not queue.ack(first, maximum) and not queue.nack(first, maximum),
+                        "reclaim restored exhausted ownership")
+                require(queue.enqueue({"after": finish}, "after") == second + 1,
+                        "token exhaustion poisoned enqueue")
+                exhausted.append(finish)
+        with Queue(db) as restarted:
+            require(restarted.enqueue({"first": finish}, "first") == first,
+                    "boundary restart lost idempotency")
+            if finish == "ack":
+                require(restarted.claim("empty", 1) is None, "done max token redelivered")
+            require(restarted._db.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                    "token boundary damaged database")
+
+    db = folder / "id-limit.db"
+    with Queue(db) as queue:
+        retained = queue.enqueue({"retained": True}, "retained")
+        queue._db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='tasks'", (maximum - 1,))
+        last = queue.enqueue({"last": True}, "last")
+        require(type(last) is int and last == maximum, "last task ID not exact")
+        before = snapshot(queue)
+        try:
+            queue.enqueue({"overflow": True}, "overflow")
+        except sqlite3.OperationalError as exc:
+            require(exc.sqlite_errorcode == sqlite3.SQLITE_FULL, "unexpected ID exhaustion error")
+        else:
+            raise AssertionError("task ID exhaustion reused an ID")
+        require(not queue._db.in_transaction and snapshot(queue) == before,
+                "failed enqueue changed tasks or sequence")
+    with Queue(db) as queue:
+        require(queue.enqueue({"retained": True}, "retained") == retained
+                and queue.enqueue({"last": True}, "last") == last,
+                "exhausted ID allocator broke retained keys after restart")
+        expect_value_error(lambda: queue.enqueue({"conflict": True}, "last"))
+        for expected in (retained, last):
+            owner = queue.claim("drain-at-id-limit", 1)
+            require(owner["task_id"] == expected and queue.ack(expected, owner["token"]),
+                    "ID exhaustion prevented existing work from completing")
+        require(queue.claim("empty", 1) is None, "ID exhaustion persisted rejected payload")
+        require(queue._db.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                "ID boundary damaged database")
+    return {"lease_cases": len(lease_cases), "last_token": maximum,
+            "exhausted_head_cases": exhausted, "last_task_id": last,
+            "scope": "synthetic near-limit fixtures; atomic failure, restart and consumer completion"}
 
 
 def expiration(folder):
