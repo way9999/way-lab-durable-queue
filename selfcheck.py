@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import time
 
@@ -189,6 +188,8 @@ def child(args):
 
 
 def race(folder, db, action, workers=6):
+    import subprocess
+
     folder.mkdir()
     gate = folder / "gate"
     processes = []
@@ -843,6 +844,8 @@ def expiration(folder):
 
 
 def crash_restart(folder):
+    import subprocess
+
     db = folder / "crash.db"
     marker = folder / "crash-claim.json"
     with Queue(db) as queue:
@@ -911,6 +914,8 @@ def concurrency(folder):
 
 
 def lock_contention(folder):
+    import subprocess
+
     db = folder / "locked.db"
     measurements = {}
     with Queue(db) as queue:
@@ -1064,7 +1069,169 @@ def malformed(folder):
                     "Unicode payload changed across persistence")
             require(queue.ack(task_id, claim["token"]), "Unicode payload ack rejected")
         require(queue.claim("empty", 1) is None, "rejected Unicode payload was persisted")
-    return {"invalid_payload_shapes": len(bad_payloads), "validation_rollback": "ok"}
+    return {"invalid_payload_shapes": len(bad_payloads), "validation_rollback": "ok",
+            "json_identity": json_identity(folder), "text_identity": text_identity(folder)}
+
+
+def json_identity(folder):
+    """Typed consumer oracle for JSON identity, aliasing and invalid-input atomicity."""
+    from copy import deepcopy
+    import random
+
+    seed = 65261213
+    rng = random.Random(seed)
+    atoms = [None, False, True, 0, 1, -1, 0.0, -0.0, 1.0, 1e300,
+             10**80, "", "\x00\n", "中文", "\U0001f600", "é", "e\u0301"]
+
+    def generate(depth):
+        if depth == 0 or rng.randrange(3) == 0:
+            return rng.choice(atoms)
+        if rng.randrange(2):
+            return [generate(depth - 1) for _ in range(rng.randrange(4))]
+        return {key: generate(depth - 1) for key in rng.sample(
+            ["", "a", "z", "\x00", "中文", "\U0001f600"], rng.randrange(4))}
+
+    def reordered(value):
+        if type(value) is dict:
+            return {key: reordered(item) for key, item in reversed(list(value.items()))}
+        if type(value) is list:
+            return [reordered(item) for item in value]
+        return value
+
+    # Python equality conflates these pairs; the JSON contract must not.
+    conflicts = [(1, 1.0), (True, 1), (False, 0), (0.0, -0.0),
+                 ([1, 2], [2, 1]), ("é", "e\u0301"),
+                 ({"a": [1]}, {"a": [1.0]}),
+                 ({"é": None}, {"e\u0301": None}), (None, "null")]
+    shared = {"z": [True, -0.0, "\U0001f600"], "a": {"\x00": 10**80}}
+    dag = {"right": shared, "left": shared}
+    payloads = [a for a, _ in conflicts] + [dag] + [generate(4) for _ in range(12)]
+    expected = deepcopy(payloads)
+    db = folder / "json-identity.db"
+    now = 1_700_000_000_000_000
+
+    def snapshot():
+        with closing(sqlite3.connect(db)) as observer:
+            require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                    "JSON identity damaged SQLite integrity")
+            return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+    with queue_clock(lambda: now), Queue(db) as queue:
+        ids = [queue.enqueue(value, f"json-{i}") for i, value in enumerate(payloads)]
+        # Enqueue serializes now, not when a later consumer claims the task.
+        shared["z"].append("caller mutation")
+        shared["a"].clear()
+        dag["later"] = True
+        before = snapshot()
+        for i, (_, other) in enumerate(conflicts):
+            expect_value_error(lambda i=i, other=other: queue.enqueue(other, f"json-{i}"))
+        cycle = {}
+        cycle["self"] = cycle
+        deep = None
+        for _ in range(1500):
+            deep = [deep]
+        rejected = [cycle, deep, {"nested": [{"bad": float("nan")}]},
+                    {"nested": [{"bad": "\ud800"}]}]
+        for value in rejected:
+            for key in ("invalid-json", "json-0"):
+                expect_value_error(lambda value=value, key=key: queue.enqueue(value, key))
+        require(snapshot() == before, "JSON rejection changed tasks, ownership or ID sequence")
+    with queue_clock(lambda: now), Queue(db) as queue:
+        for i, value in enumerate(expected):
+            require(queue.enqueue(reordered(value), f"json-{i}") == ids[i],
+                    "nested key permutation changed persisted idempotency")
+            owner = queue.claim("json-consumer", 10)
+            require(owner is not None and owner["task_id"] == ids[i]
+                    and owner["token"] == 1
+                    and QueueOracle.identity(owner["payload"]) == QueueOracle.identity(value),
+                    "JSON restart/FIFO/typed round trip changed payload")
+            if type(owner["payload"]) is dict:
+                owner["payload"].clear()
+            elif type(owner["payload"]) is list:
+                owner["payload"].append("consumer mutation")
+            require(queue.nack(ids[i], 1), "JSON first delivery nack rejected")
+            again = queue.claim("json-redelivery", 10)
+            require(again is not None and again["task_id"] == ids[i] and again["token"] == 2
+                    and QueueOracle.identity(again["payload"]) == QueueOracle.identity(value),
+                    "mutating claimed payload changed persisted redelivery")
+            require(not queue.ack(ids[i], 1) and queue.ack(ids[i], 2), "JSON redelivery fencing")
+        require(queue.claim("empty", 10) is None, "JSON rejects or retries created extra tasks")
+    with Queue(db) as queue:
+        for i, value in enumerate(expected):
+            require(queue.enqueue(reordered(value), f"json-{i}") == ids[i],
+                    "JSON completed key lost after second restart")
+        require(queue.claim("empty", 10) is None, "JSON completed task resurrected")
+    require(snapshot()[1] == [("tasks", len(expected))], "JSON failure consumed task ID")
+    return {"seed": seed, "tasks": len(expected), "conflicts_rejected": len(conflicts),
+            "invalid_calls_rejected": 2 * len(rejected), "deliveries": 2 * len(expected),
+            "restart_idempotency": True, "caller_and_consumer_mutation_isolated": True,
+            "scope": "bounded synthetic JSON values; typed oracle, not production encoder; no resource stress"}
+
+
+def text_identity(folder):
+    """Exact text identities survive SQLite bindings, ownership changes and restart."""
+    keys = ["key", " key", "key ", "KEY", "key\x00", "key\x00tail",
+            "é", "e\u0301", "\U0001f600", "\x00", "\u200b", "\u00a0key\u00a0"]
+    invalid = ["", " \t\r\n", "\u00a0\u2003", "\ud800", "x\udfff", "\ud83d\ude00"]
+    db = folder / "text-identity.db"
+    now = [1_700_000_000_000_000]
+    payload = {"synthetic": "same payload for every distinct key"}
+
+    def snapshot():
+        with closing(sqlite3.connect(db)) as observer:
+            return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+    with queue_clock(lambda: now[0]), Queue(db) as queue:
+        ids = [queue.enqueue(payload, key) for key in keys]
+        require(ids == list(range(1, len(keys) + 1)), "distinct text keys were folded")
+        before = snapshot()
+        for key in invalid:
+            expect_value_error(lambda key=key: queue.enqueue(payload, key))
+        for worker in invalid:
+            expect_value_error(lambda worker=worker: queue.claim(worker, 1))
+        require(snapshot() == before and not queue._db.in_transaction,
+                "invalid text consumed an ID, token or pending task")
+    with queue_clock(lambda: now[0]), Queue(db) as queue:
+        for task, key in zip(ids, keys):
+            require(queue.enqueue(payload, key) == task, "text key changed on restart")
+            expect_value_error(lambda key=key: queue.enqueue(["conflict"], key))
+            owner = queue.claim(key, 1)
+            require(owner == {"task_id": task, "payload": payload, "token": 1,
+                              "lease_until_us": now[0] + 1_000_000},
+                    "text identity changed FIFO, payload or first ownership")
+            before = snapshot()
+            row = before[0][task - 1]
+            require(row[1] == key and row[5] == key, "key or worker text was transformed")
+            for worker in invalid:
+                expect_value_error(lambda worker=worker: queue.claim(worker, 1))
+            require(snapshot() == before, "invalid worker altered live ownership")
+            now[0] = owner["lease_until_us"]
+            require(not queue.ack(task, 1) and not queue.nack(task, 1),
+                    "text owner accepted at its deadline")
+            worker = "replacement:" + key
+            again = queue.claim(worker, 1)
+            require(again == {"task_id": task, "payload": payload, "token": 2,
+                              "lease_until_us": now[0] + 1_000_000},
+                    "text owner automatic reclaim or fencing changed")
+            require(snapshot()[0][task - 1][5] == worker, "replacement worker changed")
+            require(not queue.ack(task, 1) and queue.ack(task, 2), "text owner fencing")
+    with Queue(db) as queue:
+        for task, key in zip(ids, keys):
+            require(queue.enqueue(payload, key) == task, "done text key lost on restart")
+        require(queue.claim("empty", 1) is None, "text key retry created another task")
+        require(queue._db.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                "text identity damaged database")
+    rows, sequence = snapshot()
+    require([row[1] for row in rows] == keys and all(row[3] == "done" and row[4] == 2
+            and row[5:7] == (None, None) for row in rows)
+            and sequence == [("tasks", len(keys))], "text identity final state or sequence")
+    return {"distinct_keys": len(keys), "conflicts_rejected": len(keys),
+            "invalid_calls_rejected": len(invalid) * (2 + len(keys)),
+            "deliveries": 2 * len(keys), "restart_idempotency": True,
+            "worker_text_preserved": True,
+            "scope": "synthetic exact text identity; no normalization or resource stress"}
 
 
 def cli_numeric_boundaries(folder, invoke):
@@ -1132,6 +1299,7 @@ def cli_numeric_boundaries(folder, invoke):
 
 def cli_invoke(request, code, database):
     import os
+    import subprocess
 
     # The wire protocol is UTF-8 even when Python's text stdin is not.
     proc = subprocess.run(
@@ -1147,6 +1315,7 @@ def cli_invoke(request, code, database):
 
 def cli_requests(folder):
     import os
+    import subprocess
     encoding_env = dict(os.environ, PYTHONIOENCODING="cp1252:strict", PYTHONUTF8="0")
     db = folder / "cli.db"
 
@@ -1173,7 +1342,8 @@ def cli_requests(folder):
             "CLI valid surrogate escape pair did not decode to a Unicode scalar")
     require(invoke(json.dumps({"op": "ack", "task_id": unicode_task,
                                "token": unicode_claim["token"]}))["result"], "CLI Unicode ack")
-    enqueue = '{"op":"enqueue","payload":{"cli":true},"idempotency_key":"cli"}'
+    enqueue = json.dumps({"op": "enqueue", "payload": {"cli": True},
+                          "idempotency_key": " cli\x00\U0001f600 "}, ensure_ascii=False)
     task = invoke(enqueue)["result"]
     invalid_bytes = subprocess.run(
         [sys.executable, "-S", "-B", str(ROOT / "project.py"), str(db)],
@@ -1187,9 +1357,17 @@ def cli_requests(folder):
     with closing(sqlite3.connect(db)) as conn:
         require(conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task,)).fetchone()
                 == ("pending",), "invalid UTF-8 input changed the existing task")
-    require(invoke(enqueue)["result"] == task, "CLI duplicate enqueue")
-    invoke('{"op":"enqueue","payload":false,"idempotency_key":"cli"}', 2)
-    claim = invoke('{"op":"claim","worker":"cli","lease_seconds":10}')["result"]
+    require(invoke(json.dumps(json.loads(enqueue)))["result"] == task,
+            "CLI escaped/raw key identity or duplicate enqueue")
+    conflict = json.loads(enqueue)
+    conflict["payload"] = False
+    invoke(json.dumps(conflict), 2)
+    worker = " cli\x00\U0001f600 "
+    claim = invoke(json.dumps({"op": "claim", "worker": worker, "lease_seconds": 10},
+                              ensure_ascii=False))["result"]
+    with closing(sqlite3.connect(db)) as conn:
+        require(conn.execute("SELECT idempotency_key, worker FROM tasks WHERE task_id = ?",
+                             (task,)).fetchone() == (worker, worker), "CLI text identity changed")
     require(claim["task_id"] == task and claim["payload"] == {"cli": True}, "CLI payload roundtrip")
     require(invoke(json.dumps({"op": "nack", "task_id": task, "token": claim["token"]}))["result"],
             "CLI nack rejected")
@@ -1413,6 +1591,8 @@ def input_hashes():
 
 def commit_retry_deadlines(folder):
     """A failed COMMIT grants no ownership extension to a later retry."""
+    import subprocess
+
     base = 1_700_000_000_000_000
     results = []
     for operation in ("ack", "nack"):
@@ -1505,6 +1685,8 @@ def commit_retry_deadlines(folder):
 
 def commit_contention(folder):
     """A real shared reader permits BEGIN/UPDATE but prevents COMMIT in DELETE mode."""
+    import subprocess
+
     base = 1_700_000_000_000_000
     results = {}
     for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
@@ -1930,6 +2112,8 @@ def first_open_cancellation(folder, operation, before, now):
 
 def transaction_crash(folder):
     """Kill writers after dirty pages spill, before COMMIT; recover hot journals."""
+    import subprocess
+
     results = {}
     for operation in ("enqueue", "claim", "ack", "nack", "reclaim_expired"):
         db, marker = folder / f"kill-{operation}.db", folder / f"kill-{operation}.json"
@@ -2024,6 +2208,8 @@ def transaction_crash(folder):
 
 def lost_response(folder):
     """Kill after commit but before response; external storage is deliberately separate."""
+    import subprocess
+
     base = 1_700_000_000_000_000
     payload = {"response": ["lost", None]}
     exits = {}
@@ -2185,6 +2371,8 @@ def resource_fencing(folder):
 
 def hot_recovery_history(folder, operation, before, now):
     """Three gated fresh openers recover a copied hot journal, then mix API calls."""
+    import subprocess
+
     db = folder / f"recovery-{operation}.db"
     model = QueueOracle()
     payload = {"original": "x" * 65536}
@@ -2355,6 +2543,8 @@ def history_matches(model, history, snapshot):
 
 def commit_retry_history(folder):
     """COMMIT rollback, forced worker exit, then mixed retries with fresh ownership."""
+    import subprocess
+
     db = folder / "commit-history.db"
     base = 1_700_000_000_000_000
     model = QueueOracle()
@@ -2548,6 +2738,8 @@ def commit_retry_history(folder):
 
 def concurrent_history(folder):
     """Persistent real processes; independent bounded linearizability oracle."""
+    import subprocess
+
     import random
 
     db = folder / "history.db"
@@ -2706,6 +2898,7 @@ def main():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Lock
     import tempfile
+    import subprocess
 
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
