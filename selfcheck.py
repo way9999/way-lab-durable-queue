@@ -2736,7 +2736,12 @@ def main():
                                            folder / "transaction-crash", True)
             commit_result = executor.submit(measured, commit_contention,
                                             folder / "commit-contention", True)
-            pending = {transaction_crash: crash_result, commit_contention: commit_result}
+            state_result = executor.submit(measured, state_machine,
+                                           folder / "state-machine", True)
+            history_result = executor.submit(measured, concurrent_history,
+                                             folder / "concurrent-history", True)
+            pending = {transaction_crash: crash_result, commit_contention: commit_result,
+                       state_machine: state_result, concurrent_history: history_result}
             for check in (basic, expiration, crash_restart, concurrency, lock_contention,
                           commit_contention, transaction_crash, lost_response, resource_fencing,
                           clock_jumps, state_machine, concurrent_history, malformed):
@@ -2751,7 +2756,8 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--check-worker":
-        checks = {"transaction_crash": transaction_crash, "commit_contention": commit_contention}
+        checks = {check.__name__: check for check in
+                  (transaction_crash, commit_contention, state_machine, concurrent_history)}
         require(sys.argv[2] in checks, "unsupported isolated check")
         print(json.dumps(checks[sys.argv[2]](Path(sys.argv[3])), ensure_ascii=True))
         sys.exit(0)
