@@ -255,7 +255,99 @@ def basic(folder):
     with closing(sqlite3.connect(db)) as conn:
         require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity")
     boundaries = numeric_boundaries(folder)
-    return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries}
+    return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries,
+            "page_capacity": page_capacity(folder)}
+
+
+def page_capacity(folder):
+    """Real SQLITE_FULL via a connection-local page ceiling, not a full host disk."""
+    base = 1_700_000_000_000_000
+    results = []
+    for operation in ("enqueue", "claim"):
+        db = folder / f"page-capacity-{operation}.db"
+        now = [base]
+        with queue_clock(lambda: now[0]), Queue(db) as queue:
+            first = queue.enqueue({"first": operation}, "first")
+            second = queue.enqueue({"second": operation}, "second")
+            owners = [queue.claim("original", 1), queue.claim("original", 1)]
+            now[0] = owners[0]["lease_until_us"]
+
+            def snapshot():
+                with closing(sqlite3.connect(db)) as observer:
+                    require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                            "capacity failure damaged database")
+                    return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                            observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+            before = snapshot()
+            original_limit = queue._db.execute("PRAGMA max_page_count").fetchone()[0]
+            pages = queue._db.execute("PRAGMA page_count").fetchone()[0]
+            require(queue._db.execute(f"PRAGMA max_page_count={pages}").fetchone() == (pages,),
+                    "test page ceiling was not installed")
+            payload = {"capacity": "x" * 65_536}
+            worker = "w" * 65_536
+
+            def attempt():
+                return (queue.enqueue(payload, "new") if operation == "enqueue"
+                        else queue.claim(worker, 1))
+
+            try:
+                attempt()
+            except sqlite3.OperationalError as exc:
+                require(type(exc) is sqlite3.OperationalError
+                        and exc.sqlite_errorcode == sqlite3.SQLITE_FULL,
+                        "page ceiling returned the wrong error/outcome classification")
+                error = exc.sqlite_errorname
+            else:
+                raise AssertionError("page ceiling unexpectedly accepted growing write")
+            require(not queue._db.in_transaction and snapshot() == before,
+                    "SQLITE_FULL consumed ID/token or persisted partial automatic reclaim")
+            # The failed claim must not release either original lease.  Inspect via
+            # an independent connection above; expired ack alone cannot prove this.
+            for owner in owners:
+                require(not queue.ack(owner["task_id"], owner["token"])
+                        and not queue.nack(owner["task_id"], owner["token"]),
+                        "expired ownership accepted after capacity failure")
+            queue._db.execute(f"PRAGMA max_page_count={original_limit}")
+            retried = attempt()
+            if operation == "enqueue":
+                require(type(retried) is int and retried == second + 1,
+                        "failed capacity enqueue consumed an ID")
+                require(queue.enqueue(payload, "new") == retried,
+                        "capacity retry duplicated its key")
+                expect_value_error(lambda: queue.enqueue({"different": True}, "new"))
+                expected = (first, second, retried)
+                owner = queue.claim("drain", 1)
+            else:
+                expected = (first, second)
+                owner = retried
+            for index, task in enumerate(expected):
+                if index:
+                    owner = queue.claim("drain", 1)
+                token = 2 if task in (first, second) else 1
+                expected_payload = ({"first": operation} if task == first else
+                                    {"second": operation} if task == second else payload)
+                require(owner == {"task_id": task, "payload": expected_payload,
+                                  "token": token, "lease_until_us": now[0] + 1_000_000},
+                        "capacity recovery changed FIFO, payload, token or deadline")
+                require(queue.ack(task, token), "capacity recovery owner could not ack")
+            require(queue.claim("empty", 1) is None and queue.reclaim_expired() == 0,
+                    "capacity failure/retry duplicated delivery")
+            snapshot()
+        with Queue(db) as restarted:
+            require(restarted.enqueue({"first": operation}, "first") == first
+                    and restarted.enqueue({"second": operation}, "second") == second,
+                    "capacity recovery lost retained keys on restart")
+            if operation == "enqueue":
+                require(restarted.enqueue(payload, "new") == retried,
+                        "capacity retry key lost on restart")
+            require(restarted.claim("restart-empty", 1) is None,
+                    "capacity restart resurrected completed work")
+        results.append({"operation": operation, "error": error, "page_ceiling": pages,
+                        "snapshot_unchanged": True, "same_connection_retry": True,
+                        "restart_idempotency": True, "completed_tasks": len(expected)})
+    return {"cases": results,
+            "scope": "connection-local max_page_count; not host disk, journal I/O or power loss"}
 
 
 def numeric_boundaries(folder):
