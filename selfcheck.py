@@ -256,7 +256,86 @@ def basic(folder):
         require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "SQLite integrity")
     boundaries = numeric_boundaries(folder)
     return {"completed_tasks": 2, "integrity_check": "ok", "numeric_boundaries": boundaries,
-            "page_capacity": page_capacity(folder), "length_limits": length_limits(folder)}
+            "page_capacity": page_capacity(folder), "length_limits": length_limits(folder),
+            "read_length_limit": read_length_limit(folder)}
+
+
+def read_length_limit(folder):
+    """Fail while reading an existing payload after reclaim changed smaller rows."""
+    db = folder / "read-length-limit.db"
+    now = [1_700_000_000_000_000]
+    model = QueueOracle()
+
+    def call(queue, operation, args):
+        expected = model.apply(operation, args, now[0])
+        actual = getattr(queue, operation)(*args)
+        require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                f"read length recovery output mismatch: {operation}")
+        return actual
+
+    def snapshot():
+        with closing(sqlite3.connect(db)) as observer:
+            require(observer.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                    "read length failure damaged database")
+            return (observer.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    observer.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+    with queue_clock(lambda: now[0]), Queue(db) as queue:
+        payloads = [{"large": "x" * 8_192}, {"small": 1}, {"small": 2}]
+        keys = ["large", "small-1", "small-2"]
+        ids = [call(queue, "enqueue", [payload, key]) for payload, key in zip(payloads, keys)]
+        owners = [call(queue, "claim", ["seed", 1]) for _ in ids]
+        require(call(queue, "nack", [ids[0], owners[0]["token"]]),
+                "could not prepare pending oversized payload")
+        now[0] = owners[1]["lease_until_us"]
+        before = snapshot()
+        require([row[3] for row in before[0]] == ["pending", "leased", "leased"],
+                "read length fixture lost expired leases")
+        statements = []
+        previous = queue._db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4_096)
+        queue._db.set_trace_callback(statements.append)
+        try:
+            try:
+                queue.claim("read-failure", 1)
+            except sqlite3.DataError as exc:
+                require(type(exc) is sqlite3.DataError and exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG,
+                        "read length failure returned wrong error/outcome classification")
+                error = exc.sqlite_errorname
+            else:
+                raise AssertionError("read length ceiling unexpectedly accepted oversized payload")
+        finally:
+            queue._db.set_trace_callback(None)
+            queue._db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous)
+        # Trace identifies the failure phase; independent persisted/API checks prove rollback.
+        require(any("SELECT task_id, payload_json, token" in sql for sql in statements),
+                "length error happened before reading pending payload")
+        require(not queue._db.in_transaction and snapshot() == before,
+                "read length failure consumed token or persisted partial automatic reclaim")
+        for owner in owners:
+            for operation in ("ack", "nack"):
+                require(call(queue, operation, [owner["task_id"], owner["token"]]) is False,
+                        "read failure revived old ownership")
+        require(call(queue, "reclaim_expired", []) == 2,
+                "read failure lost rolled-back expired leases")
+        completed = 0
+        while (owner := call(queue, "claim", ["retry", 1])) is not None:
+            require(call(queue, "ack", [owner["task_id"], owner["token"]]),
+                    "read failure retry could not complete")
+            completed += 1
+        require(completed == 3 and call(queue, "reclaim_expired", []) == 0,
+                "read failure retry lost or duplicated tasks")
+        snapshot()
+    with queue_clock(lambda: now[0]), Queue(db) as restarted:
+        for payload, key in zip(payloads, keys):
+            call(restarted, "enqueue", [payload, key])
+            expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+        require(call(restarted, "claim", ["restart", 1]) is None,
+                "read failure restart resurrected completed tasks")
+        require(snapshot()[1] == before[1], "read failure/retry consumed a task ID")
+    return {"error": error, "length_limit": 4_096, "expired_leases_preserved": 2,
+            "snapshot_unchanged": True, "same_connection_retry": True,
+            "completed_tasks": completed, "restart_idempotency": True,
+            "scope": "existing payload read after automatic reclaim; not disk or journal I/O"}
 
 
 def length_limits(folder):
