@@ -615,22 +615,91 @@ def malformed(folder):
     return {"invalid_payload_shapes": len(bad_payloads), "validation_rollback": "ok"}
 
 
-def cli(folder):
+def cli_numeric_boundaries(folder, invoke):
+    """Real JSON CLI against synthetic exhausted allocators; no long waits."""
+    maximum = 2**63 - 1
+    db = folder / "cli-token-limit.db"
+
+    def send(op, code=0, **fields):
+        return invoke(json.dumps({"op": op, **fields}), code, db)
+
+    def snapshot():
+        with closing(sqlite3.connect(db)) as conn:
+            require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                    "CLI limit failure damaged database")
+            return (conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall())
+
+    with Queue(db) as queue:
+        first = queue.enqueue({"boundary": "token"}, "first")
+        follower = queue.enqueue({"follower": True}, "follower")
+        queue._db.execute("UPDATE tasks SET token=? WHERE task_id=?", (maximum - 1, first))
+    owner = send("claim", worker="last-generation", lease_seconds=MAX_LEASE_SECONDS)["result"]
+    require(owner["task_id"] == first and type(owner["token"]) is int
+            and owner["token"] == maximum and owner["payload"] == {"boundary": "token"},
+            "CLI lost last fencing generation")
+    require(send("nack", task_id=first, token=maximum)["result"] is True,
+            "CLI could not nack last fencing generation")
+    # Expired follower makes a failed claim's automatic reclaim observable.
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("UPDATE tasks SET state='leased',worker='fixture',token=1,lease_until_us=0 "
+                     "WHERE task_id=?", (follower,))
+    before = snapshot()
+    error = send("claim", 2, worker="exhausted", lease_seconds=1)["error"]
+    require(error["type"] == "OverflowError" and snapshot() == before,
+            "CLI exhausted claim changed owner/token/FIFO or committed automatic reclaim")
+    require(send("enqueue", payload={"boundary": "token"}, idempotency_key="first")["result"] == first,
+            "CLI restart lost exhausted task's retained key")
+
+    db = folder / "cli-id-limit.db"
+    with Queue(db) as queue:
+        queue._db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('tasks',?)", (maximum - 1,))
+        last = queue.enqueue({"boundary": "id"}, "last")
+    require(last == maximum, "CLI ID fixture did not reach boundary")
+    before = snapshot()
+    error = send("enqueue", 2, payload={"rejected": True}, idempotency_key="overflow")["error"]
+    require(error["type"] == "OperationalError" and snapshot() == before,
+            "CLI ID exhaustion changed tasks/sequence or lost structured SQLite error")
+    duplicate = send("enqueue", payload={"boundary": "id"}, idempotency_key="last")["result"]
+    require(type(duplicate) is int and duplicate == maximum, "CLI truncated retained maximum ID")
+    require(send("enqueue", 2, payload={"conflict": True}, idempotency_key="last")["error"]["type"]
+            == "ValueError" and snapshot() == before, "CLI allocator exhaustion hid key conflict")
+    owner = send("claim", worker="drain", lease_seconds=MAX_LEASE_SECONDS)["result"]
+    require(owner["task_id"] == maximum and type(owner["task_id"]) is int
+            and owner["token"] == 1 and owner["payload"] == {"boundary": "id"},
+            "CLI allocator exhaustion prevented existing delivery")
+    require(send("ack", task_id=maximum, token=1)["result"] is True,
+            "CLI could not finish maximum task ID")
+    require(send("claim", worker="empty", lease_seconds=1)["result"] is None,
+            "CLI failed enqueue left deliverable work")
+    snapshot()
+    return {"requests": 10, "structured_limit_errors": 2, "last_token": maximum,
+            "last_task_id": maximum, "failed_claim_reclaim_rolled_back": True,
+            "scope": "real CLI; synthetic near-limit databases; not resource stress"}
+
+
+def cli_invoke(request, code, database):
     import os
 
     # The wire protocol is UTF-8 even when Python's text stdin is not.
+    proc = subprocess.run(
+        [sys.executable, "-S", "-B", str(ROOT / "project.py"), str(database)],
+        input=request.encode("utf-8"), capture_output=True, timeout=10,
+        env=dict(os.environ, PYTHONIOENCODING="cp1252:strict", PYTHONUTF8="0"))
+    require(proc.returncode == code and not proc.stderr,
+            f"CLI exit {proc.returncode}: {proc.stdout} {proc.stderr}")
+    response = json.loads(proc.stdout)
+    require(response["ok"] == (code == 0), "CLI envelope disagrees with exit code")
+    return response
+
+
+def cli_requests(folder):
+    import os
     encoding_env = dict(os.environ, PYTHONIOENCODING="cp1252:strict", PYTHONUTF8="0")
     db = folder / "cli.db"
 
     def invoke(request, code=0):
-        proc = subprocess.run([sys.executable, "-S", "-B", str(ROOT / "project.py"), str(db)],
-                              input=request.encode("utf-8"), capture_output=True,
-                              env=encoding_env, timeout=10)
-        require(proc.returncode == code, f"CLI exit {proc.returncode}: {proc.stdout} {proc.stderr}")
-        require(not proc.stderr, f"CLI emitted unexpected stderr: {proc.stderr}")
-        response = json.loads(proc.stdout)
-        require(response["ok"] == (code == 0), "CLI envelope disagrees with exit code")
-        return response
+        return cli_invoke(request, code, db)
 
     invalid = ["{", "[]", '{"op":"enqueue","payload":NaN,"idempotency_key":"bad"}',
                '{"op":"enqueue","payload":1e999,"idempotency_key":"bad"}',
@@ -683,6 +752,17 @@ def cli(folder):
     require(invoke('{"op":"reclaim_expired"}')["result"] == 0, "CLI reclaim count")
     return {"malformed_requests_rejected": len(invalid), "all_operations": "ok",
             "invalid_utf8_rejected": 1, "existing_task_preserved": True}
+
+
+def cli(folder):
+    # Independent databases and subprocess UTC: overlap the two CLI histories,
+    # never the in-process clock-controlled queue checks.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        normal = executor.submit(cli_requests, folder)
+        boundaries = cli_numeric_boundaries(folder, cli_invoke)
+        return {**normal.result(), "numeric_boundaries": boundaries}
 
 
 class QueueOracle:
@@ -1182,6 +1262,118 @@ def cancellation(folder):
     require(any(c["outcome"] == "rolled_back" for c in cases), "no cancellation rollback exercised")
     return {"cases": cases, "scope": "one-shot VM cancellation; observer-resolved retry; not power loss"}
 
+def recovery_cancellation(folder, operation, before, now):
+    """Cancel three SQL phases on the same connection that recovered a hot journal."""
+    from copy import deepcopy
+    import shutil
+
+    source = folder / f"recovery-{operation}.db"
+    cases = []
+    for phase in ("begin", "write", "commit"):
+        db = folder / f"cancel-recovery-{operation}-{phase}.db"
+        shutil.copyfile(source, db)
+        shutil.copyfile(str(source) + "-journal", str(db) + "-journal")
+        model = QueueOracle()
+        model.apply("enqueue", [{"original": "x" * 65536}, "original"], 1_700_000_000_000_000)
+        if operation != "enqueue":
+            model.apply("claim", ["original", 10], 1_700_000_000_000_000)
+        args = {"enqueue": [{"recovery": True}, "cancel-retry"], "claim": ["retry", 1],
+                "ack": [1, 1], "nack": [1, 1], "reclaim_expired": []}[operation]
+
+        def snapshot():
+            with closing(sqlite3.connect(db)) as conn:
+                require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",),
+                        "recovery cancellation damaged integrity")
+                return json.loads(json.dumps([
+                    conn.execute("SELECT * FROM tasks ORDER BY task_id").fetchall(),
+                    conn.execute("SELECT * FROM sqlite_sequence ORDER BY name").fetchall()]))
+
+        def matches(state, expected):
+            actual = [[r[0], json.loads(r[2]), r[3], r[4], r[6]] for r in state[0]]
+            wanted = [[t["task_id"], t["payload"], t["state"], t["token"], t["deadline"]]
+                      for t in expected.tasks]
+            return (QueueOracle.identity(actual) == QueueOracle.identity(wanted)
+                    and state[1] == [["tasks", len(expected.tasks)]])
+
+        def call(queue, op, values):
+            expected = model.apply(op, values, utc[0])
+            actual = getattr(queue, op)(*values)
+            require(QueueOracle.identity(actual) == QueueOracle.identity(expected),
+                    f"recovery cancellation retry mismatch: {operation}/{phase}/{op}")
+            return actual
+
+        utc = [now]
+        with queue_clock(lambda: utc[0]), Queue(db) as queue:
+            require(snapshot() == before, "cancellation opener failed exact hot recovery")
+            candidate = deepcopy(model)
+            candidate.apply(operation, args, now)
+            ticks = 0
+            statements = []
+            armed = False
+            fired = False
+
+            def cancel():
+                nonlocal ticks, fired
+                ticks += 1
+                if armed and not fired:
+                    fired = True
+                    return 1
+                return 0
+
+            def trace(statement):
+                nonlocal armed
+                statements.append(statement)
+                target = (statement == "BEGIN IMMEDIATE" if phase == "begin" else
+                          statement.lstrip().startswith(("INSERT", "UPDATE")) if phase == "write" else
+                          statement == "COMMIT")
+                if target:
+                    armed = True
+
+            queue._db.set_trace_callback(trace)
+            queue._db.set_progress_handler(cancel, 1)
+            error = None
+            try:
+                getattr(queue, operation)(*args)
+            except sqlite3.OperationalError as exc:
+                error = exc
+            finally:
+                queue._db.set_progress_handler(None, 0)
+                queue._db.set_trace_callback(None)
+            require(error is not None and error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+                    and ticks > 0 and not queue._db.in_transaction,
+                    f"recovery cancellation missing or transaction leaked: {operation}/{phase}")
+            after = snapshot()
+            if isinstance(error, project.CommitOutcomeUnknown):
+                require(phase == "commit" and "COMMIT" in statements
+                        and isinstance(error.__cause__, sqlite3.Error)
+                        and error.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT,
+                        "recovery uncertain COMMIT lost cause")
+                if after == before:
+                    outcome = "unknown_rolled_back"
+                else:
+                    require(matches(after, candidate), "recovery COMMIT partially persisted")
+                    model = candidate
+                    outcome = "unknown_committed"
+            else:
+                require(after == before, "ordinary recovery cancellation hid a committed write")
+                outcome = "rolled_back"
+            # Independent test observer resolves uncertainty before retry, not the API.
+            call(queue, operation, args)
+            require(matches(snapshot(), model), "recovery retry consumed ID/token or lost state")
+            utc[0] += 20_000_000
+            while (delivery := call(queue, "claim", ["drain", 1])) is not None:
+                call(queue, "ack", [delivery["task_id"], delivery["token"]])
+        with queue_clock(lambda: utc[0]), Queue(db) as restarted:
+            for key, task in model.keys.items():
+                call(restarted, "enqueue", [task["payload"], key])
+                expect_value_error(lambda: restarted.enqueue(["conflict"], key))
+            require(call(restarted, "claim", ["empty", 1]) is None
+                    and matches(snapshot(), model), "recovery cancellation restart lost completion")
+        cases.append({"operation": operation, "phase": phase, "progress_calls": ticks,
+                      "outcome": outcome, "same_connection_retry": True, "restart": True})
+    return {"cases": cases, "scope": "copied hot journals; three post-recovery VM phases; observer-resolved retry; not power loss"}
+
+
 
 def transaction_crash(folder):
     """Kill writers after dirty pages spill, before COMMIT; recover hot journals."""
@@ -1228,6 +1420,7 @@ def transaction_crash(folder):
             import shutil
             shutil.copyfile(db, recovery_copy)
             shutil.copyfile(str(db) + "-journal", str(recovery_copy) + "-journal")
+            cancelled = recovery_cancellation(folder, operation, before, now)
             require(snapshot() == before, f"{operation}: recovery lost rows, ID, token or owner")
             # Preserve an unrecovered copy for mixed-consumer recovery, while
             # retaining every original single-connection rollback/retry assertion.
@@ -1266,7 +1459,8 @@ def transaction_crash(folder):
                 require(restarted.claim("restart", 10) is None, "restart resurrected work")
             results[operation] = {"worker_exit_code": proc.returncode, "hot_journal": True,
                                   "dirty_database_pages": True, "snapshot_restored": True,
-                                  "retry_and_restart": True, "mixed_recovery": mixed}
+                                  "retry_and_restart": True, "mixed_recovery": mixed,
+                                  "recovery_cancellation": cancelled}
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1960,22 +2154,35 @@ def main():
 
     total = time.perf_counter()
     results = {"input_hashes": input_hashes(), "checks": []}
-    def measured(check, folder):
+    def measured(check, folder, isolated=False):
         start = time.perf_counter()
-        detail = check(folder)
+        if isolated:
+            folder.mkdir()
+            proc = subprocess.run(
+                [sys.executable, "-S", "-B", str(ROOT / "selfcheck.py"),
+                 "--check-worker", check.__name__, str(folder)],
+                capture_output=True, text=True, timeout=35)
+            require(proc.returncode == 0 and not proc.stderr,
+                    f"isolated {check.__name__} failed: {proc.stdout}\n{proc.stderr}")
+            detail = json.loads(proc.stdout)
+        else:
+            detail = check(folder)
         return {"name": check.__name__, "status": "passed",
                 "seconds": round(time.perf_counter() - start, 6), "measurements": detail}
 
     with tempfile.TemporaryDirectory(prefix="durable-queue-check-") as temp:
         folder = Path(temp)
-        # CLI uses its own database and subprocess clocks. Keep every in-process
-        # Queue/clock check on this thread; only CLI can safely overlap them.
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        # Only separate interpreters may overlap clock-controlled checks.
+        # The crash lane has its own directory, connections and UTC override.
+        with ThreadPoolExecutor(max_workers=2) as executor:
             cli_result = executor.submit(measured, cli, folder)
+            crash_result = executor.submit(measured, transaction_crash,
+                                           folder / "transaction-crash", True)
             for check in (basic, expiration, crash_restart, concurrency, lock_contention,
                           commit_contention, transaction_crash, lost_response, resource_fencing,
                           clock_jumps, state_machine, concurrent_history, malformed):
-                results["checks"].append(measured(check, folder))
+                results["checks"].append(crash_result.result() if check is transaction_crash
+                                         else measured(check, folder))
             results["checks"].append(cli_result.result())
     results["status"] = "passed"
     results["seconds"] = round(time.perf_counter() - total, 6)
@@ -1984,6 +2191,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--check-worker":
+        require(sys.argv[2] == "transaction_crash", "unsupported isolated check")
+        print(json.dumps(transaction_crash(Path(sys.argv[3])), ensure_ascii=True))
+        sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] in ("--crash-worker", "--race", "--lock-worker", "--read-worker",
                                            "--transaction-worker", "--response-worker", "--history-worker",
                                            "--recovery-worker"):
